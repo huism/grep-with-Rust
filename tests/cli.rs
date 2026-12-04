@@ -1,0 +1,114 @@
+#[cfg(test)]
+mod rgrep_cli_tests {
+    use std::{
+        io::Write,
+        os::unix::process::CommandExt,
+        process::{Command, Output, Stdio},
+    };
+
+    fn run(program: &str, args: &[&str], input: &[u8]) -> Output {
+        let mut child = Command::new(program)
+            .arg0("rgrep")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[track_caller]
+    fn compare(args: &[&str], input: &[u8], status: i32) {
+        let expected = run("/usr/bin/grep", args, input);
+        let actual = run(env!("CARGO_BIN_EXE_rgrep"), args, input);
+        assert_eq!(expected.status.code(), Some(status), "{args:?}");
+        assert_eq!(actual.status.code(), Some(status), "{args:?}");
+        assert_eq!(actual.stdout, expected.stdout, "stdout for {args:?}");
+        assert_eq!(actual.stderr, expected.stderr, "stderr for {args:?}");
+    }
+
+    #[track_caller]
+    // 额外给 /usr/bin/grep 传递额外参数
+    fn compare_extra(args: &[&str], extr_args: &[&str], input: &[u8], status: i32) {
+        let final_rags: &[&str] = &[args, extr_args].concat();
+        let expected = run("/usr/bin/grep", final_rags, input);
+        let actual = run(env!("CARGO_BIN_EXE_rgrep"), args, input);
+        assert_eq!(expected.status.code(), Some(status), "{args:?}");
+        assert_eq!(actual.status.code(), Some(status), "{args:?}");
+        assert_eq!(actual.stdout, expected.stdout, "stdout for {args:?}");
+        assert_eq!(actual.stderr, expected.stderr, "stderr for {args:?}");
+    }
+
+    #[test]
+    fn plain_text_from_stdin_or_file() {
+        compare(&["Rust"], b"Rust\nrust\nLearn Rust", 0);
+        compare(&["Rust", "-"], b"Rust\r\nx\n", 0);
+        compare(&["Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["missing"], b"Rust", 1);
+    }
+
+    #[test]
+    fn plain_text_from_stdin_or_files() {
+        compare(&["Rust"], b"Rust\nrust\nLearn Rust", 0);
+        compare(&["Rust", "-"], b"Rust\r\nx\n", 0);
+        compare_extra(
+            &["Rust", "tests/data/lines.txt", "tests/data/lines2.txt"],
+            &["-h"],
+            b"",
+            0,
+        );
+    }
+
+    #[test]
+    fn plain_text_from_missing_file() {
+        let result = run(
+            env!("CARGO_BIN_EXE_rgrep"),
+            &["Rust", "tests/data/no-such-file.txt"],
+            b"",
+        );
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("No such file or directory"));
+    }
+
+    #[test]
+    fn plain_text_from_bre_is_reported() {
+        let result = run(env!("CARGO_BIN_EXE_rgrep"), &["R.ust"], b"Rust\n");
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("basic regular expressions are pending")
+        );
+    }
+
+    #[test]
+    fn invalid_param() {
+        let result = run(
+            env!("CARGO_BIN_EXE_rgrep"),
+            &["-noparam", "Rust", "tests/data/no-such-file.txt"],
+            b"",
+        );
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported option"));
+    }
+
+    #[test]
+    fn fixed_strings_and_multi_patterns() {
+        compare(&["--fixed-strings", "[ok]"], b"Rust\n[ok]\nLearn Rust", 0);
+        compare(&["-F", "[ok]"], b"Rust\n[ok]\nLearn Rust", 0);
+        compare(&["-F", "one\ntwo"], b"two\none\nthree\n", 0);
+        compare(&["--", "-x"], b"left-x\nx", 0);
+        compare(&["锈"], "Rust\n锈\n铁锈\n".as_bytes(), 0);
+    }
+
+    #[test]
+    fn empty_inputs_and_patterns() {
+        compare(&[""], b"", 1);
+        compare(&[""], b"\n\nlast", 0);
+        compare(&["-F", "one\n"], b"two\n", 0);
+    }
+}
