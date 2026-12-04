@@ -19,3 +19,21 @@
 - [ ] 显示/不显示匹配的文件名 `-H` `-h`
 - [ ] ....
 
+## 编译运行
+
+```bash
+cargo build
+```
+
+```bash
+./target/debug/rgrep Rust tests/data/lines.txt tests/data/lines2.txt -
+
+./target/debug/rgrep -F '[ok]' tests/data/lines.txt
+```
+
+## 单元测试
+
+```bash
+cargo test
+```
+
