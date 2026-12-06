@@ -75,6 +75,7 @@ fn open_files(path: &Path) -> Result<(Input, Output), String> {
 struct SearchOptions {
     line_number: bool,
     fixed_strings: bool,
+    invert_match: bool,
 }
 
 fn search(
@@ -97,7 +98,7 @@ fn search(
         let selected = patterns
             .iter()
             .any(|p| p.is_empty() || text.windows(p.len()).any(|window| window == *p));
-        if selected {
+        if selected != search_opts.invert_match {
             if search_opts.line_number {
                 write!(output, "{line_number}:")?;
             }

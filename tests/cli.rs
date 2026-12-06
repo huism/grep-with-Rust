@@ -165,4 +165,20 @@ mod rgrep_cli_tests {
             0,
         );
     }
+
+    #[test]
+    fn inverted_match() {
+        compare(&["-v", "match"], b"match\nskip\n", 0);
+        compare(&["-vv", "match"], b"match\nskip\nlast", 0);
+        compare(&["--invert-match", "match"], b"match\nskip\n", 0);
+        compare(&["-v", "nomatch"], b"", 1);
+        compare(&["-v", ""], b"match\n\nskip\n", 1);
+    }
+
+    #[test]
+    fn inverted_match_with_other_args() {
+        compare(&["-vn", "match"], b"match\nskip\n", 0);
+        compare(&["-vvn", "match"], b"match\nskip\nlast", 0);
+        compare(&["-vnF", "[ok]"], b"[ok]\nskip\nlast", 0);
+    }
 }

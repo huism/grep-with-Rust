@@ -25,6 +25,7 @@ Args:
     PATTERNS = {1},
     -F, --fixed-strings = {2},
     -n, --line-number = {3},
+    -v, --invert-match = {4},
 
 Input files:
     {0}
@@ -33,6 +34,7 @@ Input files:
             self.pattern.to_str().unwrap(),
             self.search_opts.fixed_strings,
             self.search_opts.line_number,
+            self.search_opts.invert_match,
         )
     }
 }
@@ -49,11 +51,14 @@ pub fn parse_args() -> Result<Args, String> {
             args.search_opts.fixed_strings = true;
         } else if accept_options && arg_bytes == b"--line-number" {
             args.search_opts.line_number = true;
+        } else if accept_options && arg_bytes == b"--invert-match" {
+            args.search_opts.invert_match = true;
         } else if accept_options && arg_bytes.starts_with(b"-") && arg_bytes.len() > 1 {
             for flag in &arg_bytes[1..] {
                 match flag {
                     b'F' => args.search_opts.fixed_strings = true,
                     b'n' => args.search_opts.line_number = true,
+                    b'v' => args.search_opts.invert_match = true,
                     _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
                 }
             }
