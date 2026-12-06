@@ -9,6 +9,7 @@ pub struct Args {
     pub fixed_strings: bool,
     pub invert_match: bool,
     pub count: bool,
+    pub show_filename: Option<bool>,
 }
 
 impl Display for Args {
@@ -30,6 +31,8 @@ Args:
     -n, --line-number = {3},
     -v, --invert-match = {4},
     -c, --count = {5},
+    -H, --with-filename = {6},
+    -h, --no-filename = {7},
 
 Input files:
     {0}
@@ -40,6 +43,8 @@ Input files:
             self.line_number,
             self.invert_match,
             self.count,
+            self.show_filename.unwrap_or(self.files.len() > 1),
+            self.show_filename.unwrap_or(self.files.len() < 2),
         )
     }
 }
@@ -60,6 +65,10 @@ pub fn parse_args() -> Result<Args, String> {
             args.invert_match = true;
         } else if accept_options && arg_bytes == b"--count" {
             args.count = true;
+        } else if accept_options && arg_bytes == b"--with-filename" {
+            args.show_filename = Some(true);
+        } else if accept_options && arg_bytes == b"--no-filename" {
+            args.show_filename = Some(false);
         } else if accept_options && arg_bytes.starts_with(b"-") && arg_bytes.len() > 1 {
             for flag in &arg_bytes[1..] {
                 match flag {
@@ -67,6 +76,8 @@ pub fn parse_args() -> Result<Args, String> {
                     b'n' => args.line_number = true,
                     b'v' => args.invert_match = true,
                     b'c' => args.count = true,
+                    b'H' => args.show_filename = Some(true),
+                    b'h' => args.show_filename = Some(false),
                     _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
                 }
             }

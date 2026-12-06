@@ -1,4 +1,7 @@
-use std::io::{self, BufRead, Write};
+use std::{
+    io::{self, BufRead, Write},
+    path::Path,
+};
 
 use crate::args;
 
@@ -30,6 +33,9 @@ pub fn search(
                 selected_count += 1;
             }
             false if selected => {
+                if let Some(filename) = &search_opts.show_filename {
+                    write!(output, "{filename}:")?;
+                }
                 if search_opts.line_number {
                     write!(output, "{line_number}:")?;
                 }
@@ -41,6 +47,9 @@ pub fn search(
         };
     }
     if search_opts.count {
+        if let Some(filename) = &search_opts.show_filename {
+            write!(output, "{filename}:")?;
+        }
         writeln!(output, "{selected_count}")?;
     }
     Ok(if search_opts.count {
@@ -57,11 +66,24 @@ pub struct SearchOptions {
     fixed_strings: bool,
     invert_match: bool,
     count: bool,
+    show_filename: Option<String>,
 }
 #[allow(dead_code)]
 impl SearchOptions {
     pub fn new() -> SearchOptions {
         SearchOptions::default()
+    }
+
+    pub fn show_filename(mut self, args: &args::Args, path: &Path) -> Self {
+        if args.show_filename == Some(true)
+            || (args.show_filename.is_none() && args.files.len() > 1)
+        {
+            self.show_filename = match path == Path::new("-") {
+                true => Some("(standard input)".to_string()),
+                false => Some(path.as_os_str().to_string_lossy().to_string()),
+            };
+        }
+        self
     }
 }
 
@@ -72,6 +94,7 @@ impl From<&args::Args> for SearchOptions {
             line_number: args.line_number,
             invert_match: args.invert_match,
             count: args.count,
+            show_filename: None,
         }
     }
 }

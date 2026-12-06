@@ -29,8 +29,9 @@ mod rgrep_cli_tests {
         assert_eq!(actual.stderr, expected.stderr, "stderr for {args:?}");
     }
 
-    #[track_caller]
     // 额外给 /usr/bin/grep 传递额外参数
+    #[track_caller]
+    #[allow(dead_code)]
     fn compare_extra(args: &[&str], extr_args: &[&str], input: &[u8], status: i32) {
         let final_rags: &[&str] = &[args, extr_args].concat();
         let expected = run("/usr/bin/grep", final_rags, input);
@@ -53,9 +54,8 @@ mod rgrep_cli_tests {
     fn plain_text_from_stdin_or_files() {
         compare(&["Rust"], b"Rust\nrust\nLearn Rust", 0);
         compare(&["Rust", "-"], b"Rust\r\nx\n", 0);
-        compare_extra(
+        compare(
             &["Rust", "tests/data/lines.txt", "tests/data/lines2.txt"],
-            &["-h"],
             b"",
             0,
         );
@@ -124,25 +124,23 @@ mod rgrep_cli_tests {
 
     #[test]
     fn line_number_in_files() {
-        compare_extra(
+        compare(
             &[
                 "-n",
                 "Rust",
                 "tests/data/lines.txt",
                 "tests/data/lines2.txt",
             ],
-            &["-h"],
             b"",
             0,
         );
-        compare_extra(
+        compare(
             &[
                 "--line-number",
                 "Rust",
                 "tests/data/lines.txt",
                 "tests/data/lines2.txt",
             ],
-            &["-h"],
             b"",
             0,
         );
@@ -193,5 +191,48 @@ mod rgrep_cli_tests {
         compare(&["-cn", "x"], b"x\ny\nz", 0);
         compare(&["-cv", "x"], b"x\ny\nz", 0);
         compare(&["-cnv", "x"], b"x\ny\nz", 0);
+    }
+
+    #[test]
+    fn show_filename() {
+        compare(&["-H", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["--with-filename", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(
+            &[
+                "-h",
+                "Rust",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+            ],
+            b"",
+            0,
+        );
+        compare(
+            &[
+                "--no-filename",
+                "Rust",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+            ],
+            b"",
+            0,
+        );
+        compare(&["-nh", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["-nvh", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(
+            &[
+                "-nvH",
+                "Rust",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+            ],
+            b"",
+            0,
+        );
+        compare(&["-HH", "x"], b"x\ny\nz\n", 0);
+        compare(&["-H", "x"], b"\ny\nz\n", 1);
+        compare(&["-cH", "x"], b"\ny\nz\n", 1);
+        compare(&["--with-filename", "-c", "x"], b"\ny\nz\n", 1);
+        compare(&["-H", "x", "-hh"], b"x\ny\nz\n", 0);
     }
 }

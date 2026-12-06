@@ -22,7 +22,7 @@ pub fn run() -> Result<ExitCode, String> {
                 continue;
             }
         };
-        let search_opts = searcher::SearchOptions::from(&args);
+        let search_opts = searcher::SearchOptions::from(&args).show_filename(&args, path);
         found = match searcher::search(input, &mut output, args.pattern.as_bytes(), &search_opts) {
             Ok(found) => found,
             Err(message) => {
