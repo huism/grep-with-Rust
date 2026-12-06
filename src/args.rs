@@ -1,4 +1,10 @@
-use std::{env, ffi::OsString, fmt::Display, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fmt::Display,
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+};
 
 #[derive(Default)]
 pub struct Args {
@@ -10,6 +16,7 @@ pub struct Args {
     pub invert_match: bool,
     pub count: bool,
     pub show_filename: Option<bool>,
+    pub label: Option<OsString>,
 }
 
 impl Display for Args {
@@ -24,7 +31,7 @@ impl Display for Args {
         }
         write!(
             f,
-            "
+            "rgrep
 Args:
     PATTERNS = {1},
     -F, --fixed-strings = {2},
@@ -33,6 +40,7 @@ Args:
     -c, --count = {5},
     -H, --with-filename = {6},
     -h, --no-filename = {7},
+    --label = {8},
 
 Input files:
     {0}
@@ -44,7 +52,11 @@ Input files:
             self.invert_match,
             self.count,
             self.show_filename.unwrap_or(self.files.len() > 1),
-            self.show_filename.unwrap_or(self.files.len() < 2),
+            self.show_filename.unwrap_or(false),
+            self.label
+                .clone()
+                .unwrap_or(OsString::from(""))
+                .to_string_lossy(),
         )
     }
 }
@@ -53,7 +65,8 @@ pub fn parse_args() -> Result<Args, String> {
     let mut args = Args::default();
     let mut accept_options = true;
     let mut operands = Vec::new();
-    for arg in env::args_os().skip(1) {
+    let mut args_iter = env::args_os().skip(1);
+    while let Some(arg) = args_iter.next() {
         let arg_bytes = arg.as_bytes();
         if accept_options && arg_bytes == b"--" {
             accept_options = false;
@@ -69,6 +82,14 @@ pub fn parse_args() -> Result<Args, String> {
             args.show_filename = Some(true);
         } else if accept_options && arg_bytes == b"--no-filename" {
             args.show_filename = Some(false);
+        } else if accept_options && arg_bytes == b"--label" {
+            args.label = Some(
+                args_iter
+                    .next()
+                    .ok_or("option '--label' requires an argument")?,
+            );
+        } else if accept_options && let Some(label) = arg_bytes.strip_prefix(b"--label=") {
+            args.label = Some(OsStr::from_bytes(label).to_os_string());
         } else if accept_options && arg_bytes.starts_with(b"-") && arg_bytes.len() > 1 {
             for flag in &arg_bytes[1..] {
                 match flag {

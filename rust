@@ -1,0 +1,15 @@
+rgrep
+Args:
+    PATTERNS = -,
+    -F, --fixed-strings = false,
+    -n, --line-number = true,
+    -v, --invert-match = false,
+    -c, --count = false,
+    -H, --with-filename = true,
+    -h, --no-filename = true,
+    --label = --,
+
+Input files:
+    	-
+
+

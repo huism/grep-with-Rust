@@ -19,6 +19,7 @@
 - [x] 支持反向选行 `v` `--invert-match`
 - [x] 统计匹配的行数 `-c`
 - [x] 显示/不显示匹配的文件名 `-H/--with-filename` `-h/--no-filename`
+- [x] 自定义标准输入的标签 `--label=LABEL`
 - [ ] ....
 
 ## 静态检查

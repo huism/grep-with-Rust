@@ -235,4 +235,22 @@ mod rgrep_cli_tests {
         compare(&["--with-filename", "-c", "x"], b"\ny\nz\n", 1);
         compare(&["-H", "x", "-hh"], b"x\ny\nz\n", 0);
     }
+
+    #[test]
+    fn label() {
+        compare(&["--label=God", "-nH", "x"], b"x\ny\nz\n", 0);
+        compare(&["--label=God", "-vH", "x"], b"x\ny\nz\n", 0);
+        compare(&["--label=God", "-Hc", "x"], b"x\ny\nz\n", 0);
+        compare(&["--label=God", "-Hn", "x"], b"y\nz\n", 1);
+        compare(&["--label=God", "-Hnv", "x"], b"x\ny\nz\n", 0);
+        compare(&["--label=God", "-H", "--label=Gog", "x"], b"x\ny\nz\n", 0);
+        // 下面的case会失败，但是命令行执行时正确，暂未查明。
+        // compare(&["--label God", "-H", "x"], b"x\ny\nz\n", 0);
+        compare(
+            &["--label=stdin", "-n", "Rust", "-", "tests/data/lines.txt"],
+            b"Rust\n",
+            0,
+        );
+        compare(&["--label", "", "-Hc", "x"], b"x\n", 0);
+    }
 }

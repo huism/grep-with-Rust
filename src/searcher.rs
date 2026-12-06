@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     io::{self, BufRead, Write},
     path::Path,
 };
@@ -67,6 +68,7 @@ pub struct SearchOptions {
     invert_match: bool,
     count: bool,
     show_filename: Option<String>,
+    label: Option<OsString>,
 }
 #[allow(dead_code)]
 impl SearchOptions {
@@ -79,7 +81,13 @@ impl SearchOptions {
             || (args.show_filename.is_none() && args.files.len() > 1)
         {
             self.show_filename = match path == Path::new("-") {
-                true => Some("(standard input)".to_string()),
+                true => {
+                    if let Some(label) = &self.label {
+                        Some(label.clone().as_os_str().to_string_lossy().to_string())
+                    } else {
+                        Some("(standard input)".to_string())
+                    }
+                }
                 false => Some(path.as_os_str().to_string_lossy().to_string()),
             };
         }
@@ -95,6 +103,7 @@ impl From<&args::Args> for SearchOptions {
             invert_match: args.invert_match,
             count: args.count,
             show_filename: None,
+            label: args.label.clone(),
         }
     }
 }
