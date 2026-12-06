@@ -111,4 +111,58 @@ mod rgrep_cli_tests {
         compare(&[""], b"\n\nlast", 0);
         compare(&["-F", "one\n"], b"two\n", 0);
     }
+
+    #[test]
+    fn line_number_in_one_file() {
+        compare(&["-n", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["Rust", "-n", "tests/data/lines.txt"], b"", 0);
+        compare(&["Rust", "tests/data/lines.txt", "-n"], b"", 0);
+        compare(&["--line-number", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["Rust", "--line-number", "tests/data/lines.txt"], b"", 0);
+        compare(&["Rust", "tests/data/lines.txt", "--line-number"], b"", 0);
+    }
+
+    #[test]
+    fn line_number_in_files() {
+        compare_extra(
+            &[
+                "-n",
+                "Rust",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+            ],
+            &["-h"],
+            b"",
+            0,
+        );
+        compare_extra(
+            &[
+                "--line-number",
+                "Rust",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+            ],
+            &["-h"],
+            b"",
+            0,
+        );
+    }
+
+    #[test]
+    fn line_number_with_input_lines() {
+        compare(&["-n", "yes"], b"no\nyes\n\nno\nyes", 0);
+        compare(&["--line-number", ""], b"\n\nlast", 0);
+        compare(&["-n", "missing", "-"], b"x\n", 1);
+    }
+
+    #[test]
+    fn line_number_with_fixed_strings() {
+        compare(&["-nF", "."], b"abc\n.\n", 0);
+        compare(&["-Fn", "[ok]"], b"abc\n.\n[ok]\nlast", 0);
+        compare(
+            &["--line-number", "--fixed-strings", "a\nb"],
+            b"b\nc\na\n",
+            0,
+        );
+    }
 }

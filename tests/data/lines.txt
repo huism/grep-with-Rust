@@ -1,3 +1,10 @@
 Rust 大写
 rust 小写
 练习 Rust [ok]
+Rust: the line-number is 4
+rust: the line-number is 5
+
+rust: the line-number is 7
+Rust: the line-number is 8
+
+last

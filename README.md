@@ -13,11 +13,18 @@
 ## 开发进度
 
 - [x] 从标准输入或多个文件搜索普通文本（非正则文本）`-F`
-- [ ] 显示匹配的原始行号 `-n`
-- [ ] 显示未匹配的原始行号 `-vn`
+- [x] 显示匹配的原始行号 `-n` `--line-number`
+- [ ] 支持反向选行 `v` `--invert-match`
 - [ ] 统计匹配的行数 `-c`
 - [ ] 显示/不显示匹配的文件名 `-H` `-h`
 - [ ] ....
+
+## 静态检查
+
+```bash
+cargo fmt --check
+cargo clippy --offline --all-targets -- -D warnings
+```
 
 ## 编译运行
 
@@ -28,7 +35,7 @@ cargo build
 ```bash
 ./target/debug/rgrep Rust tests/data/lines.txt tests/data/lines2.txt -
 
-./target/debug/rgrep -F '[ok]' tests/data/lines.txt
+./target/debug/rgrep -nF '[ok]' tests/data/lines.txt
 ```
 
 ## 单元测试
@@ -37,3 +44,6 @@ cargo build
 cargo test
 ```
 
+## 阅读历史
+
+在项目根目录执行 `git log --oneline --reverse`，按主题中的任务号定位提交，用`git show <提交号>`阅读当时的代码和文档。
