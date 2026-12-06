@@ -1,11 +1,14 @@
-use crate::SearchOptions;
 use std::{env, ffi::OsString, fmt::Display, os::unix::ffi::OsStrExt, path::PathBuf};
 
 #[derive(Default)]
 pub struct Args {
     pub pattern: OsString,
     pub files: Vec<PathBuf>,
-    pub search_opts: SearchOptions,
+
+    pub line_number: bool,
+    pub fixed_strings: bool,
+    pub invert_match: bool,
+    pub count: bool,
 }
 
 impl Display for Args {
@@ -33,10 +36,10 @@ Input files:
 ",
             file_strings,
             self.pattern.to_str().unwrap(),
-            self.search_opts.fixed_strings,
-            self.search_opts.line_number,
-            self.search_opts.invert_match,
-            self.search_opts.count,
+            self.fixed_strings,
+            self.line_number,
+            self.invert_match,
+            self.count,
         )
     }
 }
@@ -50,20 +53,20 @@ pub fn parse_args() -> Result<Args, String> {
         if accept_options && arg_bytes == b"--" {
             accept_options = false;
         } else if accept_options && arg_bytes == b"--fixed-strings" {
-            args.search_opts.fixed_strings = true;
+            args.fixed_strings = true;
         } else if accept_options && arg_bytes == b"--line-number" {
-            args.search_opts.line_number = true;
+            args.line_number = true;
         } else if accept_options && arg_bytes == b"--invert-match" {
-            args.search_opts.invert_match = true;
+            args.invert_match = true;
         } else if accept_options && arg_bytes == b"--count" {
-            args.search_opts.count = true;
+            args.count = true;
         } else if accept_options && arg_bytes.starts_with(b"-") && arg_bytes.len() > 1 {
             for flag in &arg_bytes[1..] {
                 match flag {
-                    b'F' => args.search_opts.fixed_strings = true,
-                    b'n' => args.search_opts.line_number = true,
-                    b'v' => args.search_opts.invert_match = true,
-                    b'c' => args.search_opts.count = true,
+                    b'F' => args.fixed_strings = true,
+                    b'n' => args.line_number = true,
+                    b'v' => args.invert_match = true,
+                    b'c' => args.count = true,
                     _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
                 }
             }
@@ -77,7 +80,7 @@ pub fn parse_args() -> Result<Args, String> {
     if args.files.is_empty() {
         args.files.push(PathBuf::from("-"));
     }
-    if !args.search_opts.fixed_strings
+    if !args.fixed_strings
         && args
             .pattern
             .as_bytes()
