@@ -76,6 +76,7 @@ struct SearchOptions {
     line_number: bool,
     fixed_strings: bool,
     invert_match: bool,
+    count: bool,
 }
 
 fn search(
@@ -88,6 +89,7 @@ fn search(
     let mut found = false;
     let mut line = Vec::new();
     let mut line_number = 0_u64;
+    let mut selected_count = 0_u64;
     loop {
         line.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
@@ -98,14 +100,29 @@ fn search(
         let selected = patterns
             .iter()
             .any(|p| p.is_empty() || text.windows(p.len()).any(|window| window == *p));
-        if selected != search_opts.invert_match {
-            if search_opts.line_number {
-                write!(output, "{line_number}:")?;
+
+        let selected = selected != search_opts.invert_match;
+        match search_opts.count {
+            true if selected => {
+                selected_count += 1;
             }
-            output.write_all(text)?;
-            output.write_all(b"\n")?;
-            found = true;
-        }
+            false if selected => {
+                if search_opts.line_number {
+                    write!(output, "{line_number}:")?;
+                }
+                output.write_all(text)?;
+                output.write_all(b"\n")?;
+                found = true;
+            }
+            _ => {}
+        };
     }
-    Ok(found)
+    if search_opts.count {
+        writeln!(output, "{selected_count}")?;
+    }
+    Ok(if search_opts.count {
+        selected_count > 0
+    } else {
+        found
+    })
 }

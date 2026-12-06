@@ -181,4 +181,17 @@ mod rgrep_cli_tests {
         compare(&["-vvn", "match"], b"match\nskip\nlast", 0);
         compare(&["-vnF", "[ok]"], b"[ok]\nskip\nlast", 0);
     }
+
+    #[test]
+    fn count_selected_lines() {
+        compare(&["-c", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["--count", "Rust", "tests/data/lines.txt"], b"", 0);
+        compare(&["-c", "x"], b"", 1);
+        compare(&["-cn", "x"], b"", 1);
+        compare(&["-cv", "x"], b"", 1);
+        compare(&["-cnv", "x"], b"", 1);
+        compare(&["-cn", "x"], b"x\ny\nz", 0);
+        compare(&["-cv", "x"], b"x\ny\nz", 0);
+        compare(&["-cnv", "x"], b"x\ny\nz", 0);
+    }
 }
