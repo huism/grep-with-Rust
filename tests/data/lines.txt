@@ -7,4 +7,6 @@ rust: the line-number is 5
 rust: the line-number is 7
 Rust: the line-number is 8
 
+match
+
 last

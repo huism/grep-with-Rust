@@ -20,6 +20,7 @@
 - [x] 统计匹配的行数 `-c`
 - [x] 显示/不显示匹配的文件名 `-H/--with-filename` `-h/--no-filename`
 - [x] 自定义标准输入的标签 `--label=LABEL`
+- [x] 列出匹配行/不匹配行的输入 `-L/--files-without-match` `-l/--files-with-matches`
 - [ ] ....
 
 ## 静态检查
@@ -45,6 +46,8 @@ cargo build
 
 ```bash
 cargo test
+# 栈跟踪测试
+RUST_BACKTRACE=1 cargo test
 ```
 
 ## 阅读历史

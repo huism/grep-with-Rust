@@ -253,4 +253,47 @@ mod rgrep_cli_tests {
         );
         compare(&["--label", "", "-Hc", "x"], b"x\n", 0);
     }
+
+    #[test]
+    fn files_with_matches() {
+        compare(&["-l", "Rust"], b"x\nRust\ny\nz", 0);
+        compare(&["--files-with-matches", "Rust"], b"x\nRust\ny\nz", 0);
+        compare(&["-l", "Rust", "-n"], b"x\nRust\ny\nz", 0);
+        compare(&["-l", "Rust", "-H"], b"x\nRust\ny\nz", 0);
+        compare(&["-l", "Rust", "-c"], b"x\nRust\ny\nz", 0);
+        compare(&["-l", "Rust", "-v"], b"x\nRust\ny\nz", 0);
+        compare(&["-l", "Rust", "-vncH"], b"x\nRust\ny\nz", 0);
+        compare(&["-l", "missing"], b"x\nRust\ny\nz", 1);
+        compare(&["-l", "missing", "-vncH"], b"x\nRust\ny\nz", 0);
+
+        compare(&["-L", "missing"], b"x\nRust\ny\nz", 1);
+        compare(&["--files-without-match", "missing"], b"x\nRust\ny\nz", 1);
+        compare(&["-L", "missing", "-vncH"], b"x\nRust\ny\nz", 0);
+        compare(&["-L", "Rust"], b"x\nRust\ny\nz", 0);
+        compare(&["-L", "Rust", "-vncH"], b"x\nRust\ny\nz", 0);
+
+        compare(&["-l", "match", "tests/data/lines.txt"], b"", 0);
+        compare(&["-L", "match", "tests/data/lines.txt"], b"", 0);
+        compare(
+            &[
+                "-l",
+                "match",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+            ],
+            b"",
+            0,
+        );
+        compare(
+            &[
+                "-l",
+                "match",
+                "tests/data/lines.txt",
+                "tests/data/lines2.txt",
+                "-nvcH",
+            ],
+            b"",
+            0,
+        );
+    }
 }

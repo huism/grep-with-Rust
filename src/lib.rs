@@ -11,7 +11,7 @@ mod searcher;
 
 pub fn run() -> Result<ExitCode, String> {
     let args = args::parse_args()?;
-    let mut found = false;
+    let mut ret = false;
     let mut had_error = false;
     for path in &args.files {
         let (input, mut output) = match open_files(path) {
@@ -22,15 +22,18 @@ pub fn run() -> Result<ExitCode, String> {
                 continue;
             }
         };
-        let search_opts = searcher::SearchOptions::from(&args).show_filename(&args, path);
-        found = match searcher::search(input, &mut output, args.pattern.as_bytes(), &search_opts) {
-            Ok(found) => found,
-            Err(message) => {
-                eprintln!("rgrep: {}: {message}", path.to_string_lossy());
-                had_error = true;
-                continue;
-            }
-        };
+        let search_opts = searcher::SearchOptions::from(&args).set_filename(path);
+        let found =
+            match searcher::search(input, &mut output, args.pattern.as_bytes(), &search_opts) {
+                Ok(found) => found,
+                Err(message) => {
+                    eprintln!("rgrep: {}: {message}", path.to_string_lossy());
+                    had_error = true;
+                    continue;
+                }
+            };
+        // 多文件，有匹配成功即是SUCCESS
+        ret = ret || found;
         if let Err(message) = output.flush() {
             eprintln!("rgrep: {}: {message}", path.to_string_lossy());
             had_error = true;
@@ -39,7 +42,7 @@ pub fn run() -> Result<ExitCode, String> {
 
     Ok(if had_error {
         ExitCode::from(2)
-    } else if found {
+    } else if ret {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

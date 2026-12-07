@@ -17,6 +17,8 @@ pub struct Args {
     pub count: bool,
     pub show_filename: Option<bool>,
     pub label: Option<OsString>,
+    pub files_with_matches: bool,
+    pub files_without_match: bool,
 }
 
 impl Display for Args {
@@ -41,6 +43,8 @@ Args:
     -H, --with-filename = {6},
     -h, --no-filename = {7},
     --label = {8},
+    -L, --files-without-match = {9}
+    -l, --files-with-matches = {10}
 
 Input files:
     {0}
@@ -57,6 +61,8 @@ Input files:
                 .clone()
                 .unwrap_or(OsString::from(""))
                 .to_string_lossy(),
+            self.files_with_matches,
+            self.files_without_match
         )
     }
 }
@@ -90,6 +96,10 @@ pub fn parse_args() -> Result<Args, String> {
             );
         } else if accept_options && let Some(label) = arg_bytes.strip_prefix(b"--label=") {
             args.label = Some(OsStr::from_bytes(label).to_os_string());
+        } else if accept_options && arg_bytes == b"--files-with-matches" {
+            args.files_with_matches = true;
+        } else if accept_options && arg_bytes == b"--files-without-match" {
+            args.files_without_match = true;
         } else if accept_options && arg_bytes.starts_with(b"-") && arg_bytes.len() > 1 {
             for flag in &arg_bytes[1..] {
                 match flag {
@@ -99,6 +109,8 @@ pub fn parse_args() -> Result<Args, String> {
                     b'c' => args.count = true,
                     b'H' => args.show_filename = Some(true),
                     b'h' => args.show_filename = Some(false),
+                    b'l' => args.files_with_matches = true,
+                    b'L' => args.files_without_match = true,
                     _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
                 }
             }
