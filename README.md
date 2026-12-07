@@ -8,7 +8,11 @@
 
 类比实现Debian中`/usr/bin/grep`命令的所有参数功能特性。
 
+### 实现功能参照
+
 [man grep](https://man7.org/linux/man-pages/man1/grep.1.html)
+
+[GNU grep 与 macOS BSD grep 参数行为对照表](./docs/FUNCTIONS.md)
 
 ## 开发进度
 
