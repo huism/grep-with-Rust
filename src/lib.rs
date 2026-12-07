@@ -7,6 +7,7 @@ use std::{
 };
 
 mod args;
+mod flavor;
 mod searcher;
 
 pub fn run() -> Result<ExitCode, String> {

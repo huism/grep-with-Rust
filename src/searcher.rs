@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use crate::args;
+use crate::{args, flavor::GrepFlavor};
 
 pub fn search(
     mut input: impl BufRead,
@@ -55,7 +55,7 @@ pub fn search(
             output.write_all(b"\n")?;
         }
     }
-    if search_opts.count {
+    if search_opts.show_count() {
         if search_opts.show_filename() {
             write!(output, "{}:", search_opts.get_filename())?;
         }
@@ -119,6 +119,14 @@ impl SearchOptions {
     }
     fn show_filename(&self) -> bool {
         self.show_filename == Some(true) || (self.show_filename.is_none() && self.files_count > 1)
+    }
+    fn show_count(&self) -> bool {
+        match GrepFlavor::current() {
+            GrepFlavor::Bsd => self.count,
+            GrepFlavor::Gnu => {
+                self.count && !self.files_with_matches && !self.files_without_matches
+            }
+        }
     }
 }
 
