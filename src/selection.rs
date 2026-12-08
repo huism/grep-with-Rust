@@ -16,7 +16,15 @@ pub fn prepare(p: &[u8], ere: bool) -> Result<Selection, String> {
         let prev_anchor = anchor;
         anchor = false;
         if b == b'[' {
-            if p.get(i + 1) == Some(&b':') && p[i + 2..].windows(2).any(|w| w == b":]") {
+            if p.get(i + 1) == Some(&b':')
+                && p[i + 2..].iter().position(|b| *b == b']').is_some_and(|j| {
+                    j > 1
+                        && p[i + 2..i + 2 + j].ends_with(b":")
+                        && !p[i + 2..i + 2 + j]
+                            .iter()
+                            .any(|b| matches!(b, b'[' | b'-' | b'\\'))
+                })
+            {
                 return Err("character class syntax is [[:space:]], not [:space:]".into());
             }
             let start = i;
@@ -102,7 +110,7 @@ pub fn prepare(p: &[u8], ere: bool) -> Result<Selection, String> {
                     }
                     branch = false
                 }
-                b'^' => {
+                b'^' | b'$' => {
                     anchor = true;
                 }
                 _ => branch = false,

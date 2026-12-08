@@ -19,16 +19,38 @@ use args::Args;
 use input::Input;
 use plan::{OutputMode, SearchPlan};
 
+fn invocation_name() -> &'static OsStr {
+    static NAME: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::args_os()
+            .next()
+            .and_then(|p| std::path::Path::new(&p).file_name().map(OsStr::to_owned))
+            .unwrap_or_else(|| "rgrep".into())
+    })
+}
+
+pub fn run_cli() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(message) => {
+            diagnostic(message.as_bytes());
+            ExitCode::from(2)
+        }
+    }
+}
+
 pub fn run() -> Result<ExitCode, String> {
     let args = match Args::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
-            if e.2 {
-                let _ = writeln!(io::stderr().lock(), "{}", e.0);
+            if e.raw {
+                let _ = io::stderr()
+                    .lock()
+                    .write_all(&[e.message.as_slice(), b"\n"].concat());
             } else {
-                diagnostic(e.0.as_bytes())
+                diagnostic(&e.message)
             }
-            return Ok(ExitCode::from(e.1));
+            return Ok(ExitCode::from(e.status));
         }
     };
     let mut stdout = io::stdout().lock();
@@ -44,11 +66,15 @@ pub fn run() -> Result<ExitCode, String> {
     }
     if args.help {
         stdout
-            .write_all(include_bytes!("help.txt"))
+            .write_all(
+                include_str!("help.txt")
+                    .replacen("rgrep", &invocation_name().to_string_lossy(), 1)
+                    .as_bytes(),
+            )
             .map_err(write_error)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if args.limit == Some(0) {
+    if args.limit == Some(0) && (args.quiet || args.list != Some(args::ListKind::WithoutMatches)) {
         return Ok(ExitCode::from(1));
     }
     let plan = SearchPlan::compile(&args, flavor::GrepFlavor::current())?;
@@ -153,7 +179,8 @@ pub fn run() -> Result<ExitCode, String> {
 pub(crate) fn diagnostic(s: &[u8]) {
     let mut w = io::stderr().lock();
     let _ = w
-        .write_all(b"rgrep: ")
+        .write_all(invocation_name().as_bytes())
+        .and_then(|()| w.write_all(b": "))
         .and_then(|()| w.write_all(s))
         .and_then(|()| w.write_all(b"\n"));
 }
@@ -168,5 +195,11 @@ fn reason(e: &io::Error) -> String {
     s.split(" (os error ").next().unwrap_or(&s).to_owned()
 }
 fn write_error(e: io::Error) -> String {
+    if let Some(err) = e
+        .get_ref()
+        .and_then(|v| v.downcast_ref::<regex_engine::MatchError>())
+    {
+        return err.to_string();
+    }
     format!("write error: {}", reason(&e))
 }

@@ -20,7 +20,8 @@ void *rg_compile(const unsigned char *pattern, size_t bytes, int extended,
 }
 
 int rg_find(regex_t *rx, const unsigned char *data, size_t n, size_t start, size_t limit, size_t *span) {
-    if (n > INT_MAX || start > limit || limit > n) return -2;
+    if (n > INT_MAX) return -3;
+    if (start > limit || limit > n) return -2;
     int pos = re_search_2(rx, "", 0, (const char *)data, (int)n, (int)start, (int)(limit-start), NULL, (int)limit);
     if (pos < 0) return pos;
     int len = re_match_2(rx, "", 0, (const char *)data,(int)n,pos,NULL,(int)limit);

@@ -92,11 +92,12 @@ impl Iterator for Walk<'_> {
             }
             if md.is_dir() {
                 if self.args.directory == Directory::Skip
-                    || self
-                        .args
-                        .exclude_dirs
-                        .iter()
-                        .any(|g| matches(g, &path, explicit))
+                    || !(self.implicit && explicit)
+                        && self
+                            .args
+                            .exclude_dirs
+                            .iter()
+                            .any(|g| matches(g, &path, explicit))
                 {
                     continue;
                 }

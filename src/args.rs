@@ -8,6 +8,18 @@ use std::{
 pub const USAGE: &str =
     "Usage: rgrep [OPTION]... PATTERNS [FILE]...\nTry 'rgrep --help' for more information.";
 // Order is observable in getopt's ambiguity diagnostics. Aliases share a key.
+const BINARY_FILES: u8 = 1;
+const COLOR: u8 = 2;
+const EXCLUDE: u8 = 3;
+const EXCLUDE_FROM: u8 = 4;
+const EXCLUDE_DIR: u8 = 5;
+const GROUP_SEPARATOR: u8 = 6;
+const HELP: u8 = 7;
+const INCLUDE: u8 = 8;
+const LABEL: u8 = 9;
+const LINE_BUFFERED: u8 = 10;
+const NO_IGNORE_CASE: u8 = 11;
+const NO_GROUP_SEPARATOR: u8 = 12;
 const OPTIONS: &[(&str, u8)] = &[
     ("basic-regexp", b'G'),
     ("extended-regexp", b'E'),
@@ -16,35 +28,35 @@ const OPTIONS: &[(&str, u8)] = &[
     ("perl-regexp", b'P'),
     ("after-context", b'A'),
     ("before-context", b'B'),
-    ("binary-files", 1),
+    ("binary-files", BINARY_FILES),
     ("byte-offset", b'b'),
     ("binary", b'U'),
     ("context", b'C'),
-    ("color", 2),
-    ("colour", 2),
+    ("color", COLOR),
+    ("colour", COLOR),
     ("count", b'c'),
     ("devices", b'D'),
     ("directories", b'd'),
-    ("exclude", 3),
-    ("exclude-from", 4),
-    ("exclude-dir", 5),
+    ("exclude", EXCLUDE),
+    ("exclude-from", EXCLUDE_FROM),
+    ("exclude-dir", EXCLUDE_DIR),
     ("file", b'f'),
     ("files-with-matches", b'l'),
     ("files-without-match", b'L'),
-    ("group-separator", 6),
-    ("help", 7),
-    ("include", 8),
+    ("group-separator", GROUP_SEPARATOR),
+    ("help", HELP),
+    ("include", INCLUDE),
     ("ignore-case", b'i'),
     ("initial-tab", b'T'),
     ("invert-match", b'v'),
-    ("label", 9),
-    ("line-buffered", 10),
+    ("label", LABEL),
+    ("line-buffered", LINE_BUFFERED),
     ("line-number", b'n'),
     ("line-regexp", b'x'),
     ("max-count", b'm'),
-    ("no-ignore-case", 11),
+    ("no-ignore-case", NO_IGNORE_CASE),
     ("no-filename", b'h'),
-    ("no-group-separator", 12),
+    ("no-group-separator", NO_GROUP_SEPARATOR),
     ("no-messages", b's'),
     ("null", b'Z'),
     ("null-data", b'z'),
@@ -125,10 +137,19 @@ pub struct Args {
     pub help: bool,
     pub version: bool,
 }
-pub struct ArgError(pub String, pub u8, pub bool);
+#[derive(Debug)]
+pub struct ArgError {
+    pub message: Vec<u8>,
+    pub status: u8,
+    pub raw: bool,
+}
 impl From<String> for ArgError {
     fn from(s: String) -> Self {
-        Self(s, 2, false)
+        Self {
+            message: s.into_bytes(),
+            status: 2,
+            raw: false,
+        }
     }
 }
 impl From<&str> for ArgError {
@@ -136,18 +157,30 @@ impl From<&str> for ArgError {
         s.to_owned().into()
     }
 }
-impl std::fmt::Debug for ArgError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
+fn usage() -> String {
+    USAGE.replace("rgrep", &crate::invocation_name().to_string_lossy())
 }
 fn usage_error(msg: String) -> ArgError {
-    format!("{msg}\n{USAGE}").into()
+    format!("{msg}\n{}", usage()).into()
 }
 fn needs(key: u8) -> bool {
     matches!(
         key,
-        1 | 3 | 4 | 5 | 6 | 8 | 9 | b'A' | b'B' | b'C' | b'D' | b'd' | b'e' | b'f' | b'm'
+        BINARY_FILES
+            | EXCLUDE
+            | EXCLUDE_FROM
+            | EXCLUDE_DIR
+            | GROUP_SEPARATOR
+            | INCLUDE
+            | LABEL
+            | b'A'
+            | b'B'
+            | b'C'
+            | b'D'
+            | b'd'
+            | b'e'
+            | b'f'
+            | b'm'
     )
 }
 fn long(arg: &[u8]) -> Result<(u8, &str, Option<&[u8]>), ArgError> {
@@ -168,7 +201,7 @@ fn long(arg: &[u8]) -> Result<(u8, &str, Option<&[u8]>), ArgError> {
                 .filter(|(_, key)| matches.iter().all(|o| o.1 == *key))
         });
     if let Some(&(n, k)) = chosen {
-        if value.is_some() && !needs(k) && k != 2 {
+        if value.is_some() && !needs(k) && k != COLOR {
             return Err(usage_error(format!(
                 "option '--{n}' doesn't allow an argument"
             )));
@@ -211,7 +244,11 @@ fn read_patterns(name: &[u8]) -> Result<Vec<Vec<u8>>, ArgError> {
     } else {
         std::fs::File::open(OsStr::from_bytes(name)).and_then(|mut f| f.read_to_end(&mut data))
     };
-    res.map_err(|e| format!("{}: {}", String::from_utf8_lossy(name), crate::reason(&e)))?;
+    res.map_err(|e| ArgError {
+        message: [name, b": ", crate::reason(&e).as_bytes()].concat(),
+        status: 2,
+        raw: false,
+    })?;
     if data.is_empty() {
         return Ok(Vec::new());
     }
@@ -317,7 +354,7 @@ impl Args {
                         opt.patterns.extend(read_patterns(v)?)
                     }
                     b'i' | b'y' => opt.insensitive = true,
-                    11 => opt.insensitive = false,
+                    NO_IGNORE_CASE => opt.insensitive = false,
                     b'w' => opt.word = true,
                     b'x' => opt.whole = true,
                     b'n' => opt.line_number = true,
@@ -329,18 +366,18 @@ impl Args {
                     b'h' => opt.show_filename = Some(false),
                     b'l' => opt.list = Some(ListKind::WithMatches),
                     b'L' => opt.list = Some(ListKind::WithoutMatches),
-                    9 => opt.label = Some(OsStr::from_bytes(v).into()),
+                    LABEL => opt.label = Some(OsStr::from_bytes(v).into()),
                     b'o' => opt.only = true,
                     b'b' => opt.offset = true,
                     b'T' => opt.tab = true,
                     b'Z' => opt.null_name = true,
                     b'z' => opt.null_data = true,
-                    10 => opt.line_buffered = true,
+                    LINE_BUFFERED => opt.line_buffered = true,
                     b'A' => opt.after = Some(parse_context(v)?),
                     b'B' => opt.before = Some(parse_context(v)?),
                     b'C' => opt.context = Some(parse_context(v)?),
-                    6 => opt.separator = Some(v.to_vec()),
-                    12 => opt.separator = None,
+                    GROUP_SEPARATOR => opt.separator = Some(v.to_vec()),
+                    NO_GROUP_SEPARATOR => opt.separator = None,
                     b'm' => {
                         let s = std::str::from_utf8(v)
                             .unwrap_or("")
@@ -364,7 +401,7 @@ impl Args {
                     }
                     b'a' => opt.binary = Binary::Text,
                     b'I' => opt.binary = Binary::Ignore,
-                    1 => {
+                    BINARY_FILES => {
                         opt.binary = match v {
                             b"binary" => Binary::Detect,
                             b"text" => Binary::Text,
@@ -387,14 +424,12 @@ impl Args {
                                 } else {
                                     "ambiguous"
                                 };
-                                return Err(ArgError(
-                                    format!(
+                                return Err(ArgError{message:format!(
                                         "{why} argument '{}' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\n{USAGE}",
-                                        String::from_utf8_lossy(v)
-                                    ),
-                                    1,
-                                    false,
-                                ));
+                                        String::from_utf8_lossy(v),USAGE=usage()
+                                    ).into_bytes(),
+                                    status:1,raw:false,
+                                });
                             }
                         }
                     }
@@ -409,20 +444,20 @@ impl Args {
                             _ => return Err("unknown devices method".into()),
                         })
                     }
-                    3 | 8 => opt.rules.push((k == 8, v.to_vec())),
-                    5 => opt
+                    EXCLUDE | INCLUDE => opt.rules.push((k == INCLUDE, v.to_vec())),
+                    EXCLUDE_DIR => opt
                         .exclude_dirs
                         .push(v.strip_suffix(b"/").unwrap_or(v).to_vec()),
-                    4 => opt
+                    EXCLUDE_FROM => opt
                         .rules
                         .extend(read_patterns(v)?.into_iter().map(|p| (false, p))),
-                    2 => match param.as_deref() {
+                    COLOR => match param.as_deref() {
                         None | Some(b"auto" | b"tty" | b"if-tty") => opt.color = None,
                         Some(b"always" | b"yes" | b"force") => opt.color = Some(true),
                         Some(b"never" | b"no" | b"none") => opt.color = Some(false),
                         _ => opt.help = true,
                     },
-                    7 => opt.help = true,
+                    HELP => opt.help = true,
                     b'V' => opt.version = true,
                     b'U' => {}
                     b'u' => {
@@ -435,14 +470,18 @@ impl Args {
                         )));
                     }
                 }
-                if k == 2 && opt.color.is_none() {
+                if k == COLOR && opt.color.is_none() {
                     opt.auto_color = true;
                 }
             }
         }
         let mut operands = operands.into_iter();
         if !explicit && !opt.help && !opt.version {
-            let p = operands.next().ok_or(ArgError(USAGE.into(), 2, true))?;
+            let p = operands.next().ok_or(ArgError {
+                message: usage().into_bytes(),
+                status: 2,
+                raw: true,
+            })?;
             opt.patterns
                 .extend(p.as_bytes().split(|b| *b == b'\n').map(<[u8]>::to_vec));
         }

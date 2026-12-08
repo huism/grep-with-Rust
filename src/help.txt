@@ -1,53 +1,60 @@
 Usage: rgrep [OPTION]... PATTERNS [FILE]...
-Search records from files or standard input. Options:
-  -G, --basic-regexp
-  -E, --extended-regexp
-  -F, --fixed-regexp
-  -F, --fixed-strings
-  -P, --perl-regexp
-  -A, --after-context
-  -B, --before-context
-      --binary-files
-  -b, --byte-offset
-  -U, --binary
-      --color
-      --colour
-  -C, --context
-  -c, --count
-  -D, --devices
-  -d, --directories
-      --exclude
-      --exclude-from
-      --exclude-dir
-  -f, --file
-  -l, --files-with-matches
-  -L, --files-without-match
-      --group-separator
-      --help
-      --include
-  -i, --ignore-case
-  -T, --initial-tab
-  -v, --invert-match
-      --label
-      --line-buffered
-  -n, --line-number
-  -x, --line-regexp
-  -m, --max-count
-      --no-ignore-case
-  -h, --no-filename
-      --no-group-separator
-  -s, --no-messages
-  -Z, --null
-  -z, --null-data
-  -o, --only-matching
-  -q, --quiet
-  -r, --recursive
-  -R, --dereference-recursive
-  -e, --regexp
-  -q, --silent
-  -a, --text
-  -u, --unix-byte-offsets
-  -V, --version
-  -H, --with-filename
-  -w, --word-regexp
-Exit status: 0 selected, 1 no selected records, 2 error.
+Read FILEs in order, or stdin when no file is given. The operand - means stdin.
+PATTERNS may contain newline-separated alternatives.
+
+Matching
+  -G, --basic-regexp       Use basic regular expressions (default)
+  -E, --extended-regexp    Use extended regular expressions
+  -F, --fixed-strings      Match literal byte strings
+  -P, --perl-regexp        Use a Perl-compatible expression (PCRE2)
+  -e, --regexp=PATTERNS    Add patterns; may be repeated
+  -f, --file=FILE          Add patterns from a file, one per line
+  -i, --ignore-case        Ignore case; --no-ignore-case restores case sensitivity
+  -w, --word-regexp        Require word boundaries around the match
+  -x, --line-regexp        Require the whole record to match
+  -v, --invert-match       Select records with no match
+  -z, --null-data          Separate input and output records with NUL
+
+Output
+  -n, --line-number        Prefix records with their original line number
+  -b, --byte-offset        Show the zero-based byte offset
+  -H, --with-filename      Always show the input name
+  -h, --no-filename        Omit input names from record and count prefixes
+      --label=LABEL        Set the name printed for stdin
+  -o, --only-matching      Print each nonempty match on a separate output record
+  -c, --count              Count selected records per input
+  -l, --files-with-matches List inputs that contain a selected record
+  -L, --files-without-match  List inputs without a selected record
+  -q, --quiet, --silent    Stop successfully at the first selection, without output
+  -s, --no-messages        Suppress diagnostics for inaccessible inputs
+  -m, --max-count=NUM      Stop after NUM selected records in each input
+  -T, --initial-tab        Align prefixes and the start of nonempty records
+  -Z, --null               Terminate file names with NUL
+      --line-buffered      Flush each output record
+      --color[=WHEN], --colour[=WHEN]  Highlight output (auto, always, never)
+
+Context
+  -A, --after-context=NUM    Print NUM following records
+  -B, --before-context=NUM   Print NUM preceding records
+  -C, --context=NUM, -NUM    Set both context lengths
+      --group-separator=SEP  Separate disconnected context groups with SEP
+      --no-group-separator   Omit the separator
+
+Inputs
+  -r, --recursive          Descend into directories (default input becomes .)
+  -R, --dereference-recursive  Also follow symlinks encountered during descent
+  -d, --directories=ACTION   Read, skip, or recurse into directories
+  -D, --devices=ACTION       Read or skip devices, FIFOs, and sockets
+      --include=GLOB, --exclude=GLOB  Include or exclude matching files
+      --exclude-from=FILE    Read exclusion globs from FILE
+      --exclude-dir=GLOB     Skip matching directories
+      --binary-files=TYPE    Choose binary, text, or without-match
+  -a, --text               Treat binary inputs as text
+  -I                       Treat binary inputs as having no matches
+  -U, --binary             Accepted on Debian; does not change CR bytes
+
+  -V, --version            Show the rgrep and linked PCRE2 versions
+      --help               Show this summary
+
+Exit status is 0 for a selection, 1 for no selection, and 2 for an error.
+With -q, a selection returns 0 even after an earlier input error.

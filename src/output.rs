@@ -59,7 +59,10 @@ impl Output<'_, '_> {
         let sep = if selected { b':' } else { b'-' };
         let end = if a.null_data { 0 } else { b'\n' };
         let spans = if a.only || self.theme.is_some() {
-            self.plan.matcher.spans(line).map_err(io::Error::other)?
+            self.plan
+                .matcher
+                .spans(line)
+                .map_err(crate::regex_engine::match_error)?
         } else {
             Vec::new()
         };

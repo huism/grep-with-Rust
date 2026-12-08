@@ -436,3 +436,49 @@ fn max_count_one_allows_bounded_append_and_recursive_dash_is_a_file() {
         b"",
     );
 }
+
+#[test]
+fn zero_limit_file_listing_still_checks_operands() {
+    let f = Fixture::new();
+    expect(
+        f.cmd(&["-Lm0", "hit", "a", "absent"]).output().unwrap(),
+        2,
+        b"a\n",
+        b"rgrep: absent: No such file or directory\n",
+    );
+    expect(
+        f.cmd(&["-Lqm0", "hit", "absent"]).output().unwrap(),
+        1,
+        b"",
+        b"",
+    );
+}
+
+#[test]
+fn implicit_recursion_keeps_dot_relative_names() {
+    let f = Fixture::new();
+    expect(
+        f.cmd(&["-r", "--exclude-dir=.", "hit"]).output().unwrap(),
+        0,
+        b"a:hit\n",
+        b"",
+    );
+}
+
+#[test]
+fn ere_leading_anchor_repetition_warns_and_selects() {
+    let f = Fixture::new();
+    expect(
+        feed(f.cmd(&["-E", "$*"]), b"x\n"),
+        0,
+        b"x\n",
+        b"rgrep: warning: * at start of expression\n",
+    );
+}
+
+#[test]
+fn perl_dollar_does_not_match_before_a_newline_inside_a_nul_record() {
+    let f = Fixture::new();
+    expect(feed(f.cmd(&["-zP", "x$"]), b"x\n\0"), 1, b"", b"");
+    expect(feed(f.cmd(&["-zP", "x$"]), b"x\0"), 0, b"x\0", b"");
+}

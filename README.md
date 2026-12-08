@@ -1,63 +1,48 @@
 # grep with Rust
 
-**本项目仅学习Rust使用**
+Rust 命令行学习项目。兼容基准是 WSL Debian 上的 `/usr/bin/grep` 3.11。程序自行解析参数、遍历文件、扫描记录、输出结果并决定退出状态。正常运行不调用系统 grep。
 
-学习 `GNU grep` 命令功能特性，并用 Rust 从头实现命令行程序 `rgrep`，最终兼容 Debian 的`/usr/bin/grep`。
+## 构建与运行
 
-## 开发任务
+在 Debian 的 `~/code/rust-learning/grep-with-Rust` 目录执行：
 
-类比实现Debian中`/usr/bin/grep`命令的所有参数功能特性。
+```bash
+. ~/.cargo/env
+cargo build --offline
+./target/debug/rgrep --help
+./target/debug/rgrep -nF '[ok]' tests/data/lines.txt
+./target/debug/rgrep -Eon '[[:alpha:]]+' tests/data/lines.txt
+printf 'before\nhit\nafter\n' | ./target/debug/rgrep -nC1 hit
+./target/debug/rgrep -rl --include='*.rs' 'SearchPlan' src
+```
 
-### 实现功能参照
+使用现有 Rust、C 编译器、glibc 和 `libpcre2-8.so.0`。`build.rs` 编译本项目的薄 C 接口，使 Rust 可调用 glibc 的带长度正则 API；`-P` 动态链接系统 PCRE2。当前构建目标是 Debian GNU/Linux。
 
-[man grep](https://man7.org/linux/man-pages/man1/grep.1.html)
+## 已实现的参数
 
-[GNU grep 与 macOS BSD grep 参数行为对照表](./docs/FUNCTIONS.md)
+| 功能 | 主要参数 |
+| --- | --- |
+| 匹配及模式来源 | 默认 BRE、`-G/-E/-F/-P`、`-e/-f`、`-i/-w/-x/-v`、`--no-ignore-case` |
+| 记录与片段 | `-n/-b/-o/-T/-Z/-z`、`-H/-h`、`--label` |
+| 每个输入与全局控制 | `-l/-L/-c/-m/-q/-s`、`--line-buffered` |
+| 上下文与颜色 | `-A/-B/-C/-NUM`、组分隔符、`--color/--colour`、`GREP_COLORS` |
+| 输入处理 | `-a/-I/-U`、`--binary-files`、`-d/-D/-r/-R`、包含与排除规则 |
+| 命令行 | 长选项及无歧义的缩写、`--`、`POSIXLY_CORRECT`、`--help/-V` |
 
-## 开发进度
+匹配返回 0，无匹配返回 1，通常的参数或文件错误返回 2。`-q` 已命中时可覆盖之前的文件错误。文件列表的退出状态仍由选中行决定。
 
-[任务进度详情](./PROGRESS.md)
+## 开发与验收
 
-- [x] 从标准输入或多个文件搜索普通文本（非正则文本）`-F`
-- [x] 显示匹配的原始行号 `-n` `--line-number`
-- [x] 支持反向选行 `v` `--invert-match`
-- [x] 统计匹配的行数 `-c`
-- [x] 显示/不显示匹配的文件名 `-H/--with-filename` `-h/--no-filename`
-- [x] 自定义标准输入的标签 `--label=LABEL`
-- [x] 列出匹配行/不匹配行的输入 `-L/--files-without-match` `-l/--files-with-matches`
-- [ ] ....
-
-## 代码结构
-
-[怎样在 rgrep 中添加选项](docs/ARCHITECTURE.md) 以文件列表模式为例，说明各模块的职责、选项组合的处理位置和回归测试方法。
-
-## 静态检查
+- [代码结构与扩展方法](docs/ARCHITECTURE.md)
+- [Debian GNU grep 兼容验收](docs/COMPATIBILITY.md)
+- [开发进度与早期审查](PROGRESS.md)
+- [GNU 与 macOS 参数对照笔记](docs/FUNCTIONS.md)
 
 ```bash
 cargo fmt --check
+cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
+cargo build --offline
+python3 tools/audit_compat.py
+python3 tools/check_interactions.py
 ```
-
-## 编译运行
-
-```bash
-cargo build
-```
-
-```bash
-./target/debug/rgrep Rust tests/data/lines.txt tests/data/lines2.txt -
-
-./target/debug/rgrep -nF '[ok]' tests/data/lines.txt
-```
-
-## 单元测试
-
-```bash
-cargo test
-# 栈跟踪测试
-RUST_BACKTRACE=1 cargo test
-```
-
-## 阅读历史
-
-在项目根目录执行 `git log --oneline --reverse`，按主题中的任务号定位提交，用`git show <提交号>`阅读当时的代码和文档。

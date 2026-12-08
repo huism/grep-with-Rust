@@ -51,6 +51,17 @@ unsafe extern "C" {
     fn pcre2_get_error_message_8(err: i32, p: *mut u8, n: usize) -> i32;
     fn pcre2_config_8(key: u32, buf: *mut c_void) -> i32;
 }
+#[derive(Debug)]
+pub(crate) struct MatchError(String);
+impl std::fmt::Display for MatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for MatchError {}
+pub(crate) fn match_error(s: String) -> std::io::Error {
+    std::io::Error::other(MatchError(s))
+}
 fn bytes(b: &[u8]) -> *const u8 {
     if b.is_empty() {
         c"".as_ptr().cast()
@@ -59,9 +70,14 @@ fn bytes(b: &[u8]) -> *const u8 {
     }
 }
 pub fn pcre_version() -> String {
-    let mut b = [0u8; 80];
-    unsafe {
-        pcre2_config_8(11, b.as_mut_ptr().cast());
+    const PCRE2_CONFIG_VERSION: u32 = 11;
+    let size = unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, ptr::null_mut()) };
+    if size <= 0 {
+        return "unknown".into();
+    }
+    let mut b = vec![0u8; size as usize];
+    if unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, b.as_mut_ptr().cast()) } < 0 {
+        return "unknown".into();
     }
     String::from_utf8_lossy(b.split(|x| *x == 0).next().unwrap()).into_owned()
 }
@@ -107,6 +123,7 @@ impl Posix {
         match r {
             0 => Ok(Some(span[0]..span[1])),
             -1 => Ok(None),
+            -3 => Err("input record exceeds the glibc regex offset limit".into()),
             _ => Err("regular expression search failed".into()),
         }
     }
@@ -125,9 +142,11 @@ impl Perl {
         let mut err = 0;
         let mut pos = 0;
         const PCRE2_CASELESS: u32 = 0x8;
+        const PCRE2_DOLLAR_ENDONLY: u32 = 0x10;
         const PCRE2_UTF: u32 = 0x80000;
         const PCRE2_MATCH_INVALID_UTF: u32 = 0x4000000;
-        let flags = if icase { PCRE2_CASELESS } else { 0 }
+        let flags = PCRE2_DOLLAR_ENDONLY
+            | if icase { PCRE2_CASELESS } else { 0 }
             | if utf {
                 PCRE2_UTF | PCRE2_MATCH_INVALID_UTF
             } else {

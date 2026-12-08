@@ -64,6 +64,11 @@ pub fn scan(
         binary: false,
         resume: None,
     };
+    if a.limit == Some(0) {
+        result.read_error = input.fill_buf().err();
+        out.finish(0)?;
+        return Ok(result);
+    }
     let mut raw = Vec::new();
     let mut binary = false;
     let mut checked = 0;
@@ -101,7 +106,11 @@ pub fn scan(
             .or_else(|| if binary { raw.strip_suffix(&[0]) } else { None })
             .unwrap_or(&raw);
         let select = result.resume.is_none()
-            && (p.matcher.selects(line).map_err(io::Error::other)? != a.invert_match);
+            && (p
+                .matcher
+                .selects(line)
+                .map_err(crate::regex_engine::match_error)?
+                != a.invert_match);
         if select {
             result.selected_count += 1;
             if a.limit == Some(result.selected_count) {
