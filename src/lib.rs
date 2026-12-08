@@ -1,73 +1,102 @@
 use std::{
-    fs::File,
-    io::{self, BufRead, BufReader, BufWriter, LineWriter, Write},
+    ffi::OsStr,
+    io::{self, BufRead, BufWriter, Write},
     os::unix::ffi::OsStrExt,
-    path::Path,
     process::ExitCode,
 };
 
 mod args;
 mod flavor;
+mod input;
+mod matcher;
+mod output;
+mod plan;
 mod searcher;
 
+use args::Args;
+use flavor::GrepFlavor;
+use input::Input;
+use output::OutputMode;
+use plan::SearchPlan;
+
 pub fn run() -> Result<ExitCode, String> {
-    let args = args::parse_args()?;
-    let mut ret = false;
+    let args = Args::parse(std::env::args_os().skip(1))?;
+    let plan = SearchPlan::compile(&args, GrepFlavor::current())?;
+    if plan.skip_inputs {
+        return Ok(ExitCode::from(1));
+    }
+
+    let mut stdout = io::stdout().lock();
+    let destination = if matches!(plan.output.mode, OutputMode::Lines { .. }) {
+        input::regular_file_metadata(&stdout).map_err(write_error)?
+    } else {
+        None
+    };
+    let mut selected = false;
     let mut had_error = false;
     for path in &args.files {
-        let (input, mut output) = match open_files(path) {
-            Ok(fd) => fd,
-            Err(message) => {
-                eprintln!("rgrep: {message}");
+        let source = Input::new(path, args.label.as_deref());
+        let name = source.name();
+        let reader = match source.open(destination.as_ref()) {
+            Ok(reader) => reader,
+            Err(err) => {
+                input_error(name, &reason(&err));
                 had_error = true;
                 continue;
             }
         };
-        let search_opts = searcher::SearchOptions::from(&args).set_filename(path);
-        let found =
-            match searcher::search(input, &mut output, args.pattern.as_bytes(), &search_opts) {
-                Ok(found) => found,
-                Err(message) => {
-                    eprintln!("rgrep: {}: {message}", path.to_string_lossy());
-                    had_error = true;
-                    continue;
-                }
-            };
-        // 多文件，有匹配成功即是SUCCESS
-        ret = ret || found;
-        if let Err(message) = output.flush() {
-            eprintln!("rgrep: {}: {message}", path.to_string_lossy());
+        let mut buffered;
+        let out: &mut dyn Write = match source {
+            Input::Stdin(_) => &mut stdout,
+            Input::File(_) => {
+                buffered = BufWriter::new(&mut stdout);
+                &mut buffered
+            }
+        };
+        let result = search_input(&plan, reader, &mut *out, name).map_err(write_error)?;
+        if let Some(err) = result.read_error {
+            input_error(name, &reason(&err));
             had_error = true;
         }
+        selected |= result.selected_count > 0;
+        out.flush().map_err(write_error)?;
     }
-
     Ok(if had_error {
         ExitCode::from(2)
-    } else if ret {
+    } else if selected {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     })
 }
 
-type Input = Box<dyn BufRead>;
-type Output = Box<dyn Write>;
+fn search_input(
+    plan: &SearchPlan<'_>,
+    reader: impl BufRead,
+    mut out: impl Write,
+    name: &OsStr,
+) -> io::Result<searcher::SearchResult> {
+    let name = name.as_bytes();
+    let result = searcher::scan(reader, &plan.matcher, plan.scan, |n, line| {
+        plan.output.selected_line(&mut out, name, n, line)
+    })?;
+    plan.output
+        .finish_input(&mut out, name, result.selected_count)?;
+    Ok(result)
+}
 
-fn open_files(path: &Path) -> Result<(Input, Output), String> {
-    if path == Path::new("-") {
-        Ok((
-            Box::new(io::stdin().lock()),
-            Box::new(LineWriter::new(io::stdout().lock())),
-        ))
-    } else {
-        let fd = File::open(path).map_err(|err| {
-            let message = err.to_string();
-            let reason = message.split(" (os error ").next().unwrap_or(&message);
-            format!("{}: {reason}", path.display())
-        })?;
-        Ok((
-            Box::new(BufReader::new(fd)),
-            Box::new(BufWriter::new(io::stdout().lock())),
-        ))
-    }
+fn reason(error: &io::Error) -> String {
+    let msg = error.to_string();
+    msg.split(" (os error ").next().unwrap_or(&msg).to_owned()
+}
+fn write_error(error: io::Error) -> String {
+    format!("write error: {}", reason(&error))
+}
+
+fn input_error(name: &OsStr, message: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr
+        .write_all(b"rgrep: ")
+        .and_then(|()| stderr.write_all(name.as_bytes()))
+        .and_then(|()| writeln!(stderr, ": {message}"));
 }

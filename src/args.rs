@@ -1,137 +1,102 @@
 use std::{
-    env,
     ffi::{OsStr, OsString},
-    fmt::Display,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKind {
+    WithMatches,
+    WithoutMatches,
+}
 
 #[derive(Default)]
 pub struct Args {
     pub pattern: OsString,
     pub files: Vec<PathBuf>,
-
     pub line_number: bool,
     pub fixed_strings: bool,
     pub invert_match: bool,
     pub count: bool,
     pub show_filename: Option<bool>,
     pub label: Option<OsString>,
-    pub files_with_matches: bool,
-    pub files_without_match: bool,
+    pub list: Option<ListKind>,
 }
 
-impl Display for Args {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut file_strings: String = String::default();
-        for path in self.files.clone() {
-            if let Ok(p) = path.into_string() {
-                file_strings.push('\t');
-                file_strings.push_str(p.as_str());
-                file_strings.push('\n');
-            }
-        }
-        write!(
-            f,
-            "rgrep
-Args:
-    PATTERNS = {1},
-    -F, --fixed-strings = {2},
-    -n, --line-number = {3},
-    -v, --invert-match = {4},
-    -c, --count = {5},
-    -H, --with-filename = {6},
-    -h, --no-filename = {7},
-    --label = {8},
-    -L, --files-without-match = {9}
-    -l, --files-with-matches = {10}
-
-Input files:
-    {0}
-",
-            file_strings,
-            self.pattern.to_str().unwrap(),
-            self.fixed_strings,
-            self.line_number,
-            self.invert_match,
-            self.count,
-            self.show_filename.unwrap_or(self.files.len() > 1),
-            self.show_filename.unwrap_or(false),
-            self.label
-                .clone()
-                .unwrap_or(OsString::from(""))
-                .to_string_lossy(),
-            self.files_with_matches,
-            self.files_without_match
-        )
-    }
-}
-
-pub fn parse_args() -> Result<Args, String> {
-    let mut args = Args::default();
-    let mut accept_options = true;
-    let mut operands = Vec::new();
-    let mut args_iter = env::args_os().skip(1);
-    while let Some(arg) = args_iter.next() {
-        let arg_bytes = arg.as_bytes();
-        if accept_options && arg_bytes == b"--" {
-            accept_options = false;
-        } else if accept_options && arg_bytes == b"--fixed-strings" {
-            args.fixed_strings = true;
-        } else if accept_options && arg_bytes == b"--line-number" {
-            args.line_number = true;
-        } else if accept_options && arg_bytes == b"--invert-match" {
-            args.invert_match = true;
-        } else if accept_options && arg_bytes == b"--count" {
-            args.count = true;
-        } else if accept_options && arg_bytes == b"--with-filename" {
-            args.show_filename = Some(true);
-        } else if accept_options && arg_bytes == b"--no-filename" {
-            args.show_filename = Some(false);
-        } else if accept_options && arg_bytes == b"--label" {
-            args.label = Some(
-                args_iter
-                    .next()
-                    .ok_or("option '--label' requires an argument")?,
-            );
-        } else if accept_options && let Some(label) = arg_bytes.strip_prefix(b"--label=") {
-            args.label = Some(OsStr::from_bytes(label).to_os_string());
-        } else if accept_options && arg_bytes == b"--files-with-matches" {
-            args.files_with_matches = true;
-        } else if accept_options && arg_bytes == b"--files-without-match" {
-            args.files_without_match = true;
-        } else if accept_options && arg_bytes.starts_with(b"-") && arg_bytes.len() > 1 {
-            for flag in &arg_bytes[1..] {
-                match flag {
-                    b'F' => args.fixed_strings = true,
-                    b'n' => args.line_number = true,
-                    b'v' => args.invert_match = true,
-                    b'c' => args.count = true,
-                    b'H' => args.show_filename = Some(true),
-                    b'h' => args.show_filename = Some(false),
-                    b'l' => args.files_with_matches = true,
-                    b'L' => args.files_without_match = true,
-                    _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
+impl Args {
+    /// Parse operands and options in command-line order, excluding argv[0].
+    pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut args = Self::default();
+        let mut accept_options = true;
+        let mut operands = Vec::new();
+        let mut iter = argv.into_iter();
+        while let Some(arg) = iter.next() {
+            let bytes = arg.as_bytes();
+            if !accept_options || bytes == b"-" || !bytes.starts_with(b"-") {
+                operands.push(arg);
+            } else if bytes == b"--" {
+                accept_options = false;
+            } else if bytes == b"--label" {
+                args.label = Some(iter.next().ok_or("option '--label' requires an argument")?);
+            } else if let Some(label) = bytes.strip_prefix(b"--label=") {
+                args.label = Some(OsStr::from_bytes(label).into());
+            } else {
+                let flags: &[u8] = match bytes {
+                    b"--fixed-strings" => b"F",
+                    b"--line-number" => b"n",
+                    b"--invert-match" => b"v",
+                    b"--count" => b"c",
+                    b"--with-filename" => b"H",
+                    b"--no-filename" => b"h",
+                    b"--files-with-matches" => b"l",
+                    b"--files-without-match" => b"L",
+                    _ => &bytes[1..],
+                };
+                for flag in flags {
+                    match flag {
+                        b'F' => args.fixed_strings = true,
+                        b'n' => args.line_number = true,
+                        b'v' => args.invert_match = true,
+                        b'c' => args.count = true,
+                        b'H' => args.show_filename = Some(true),
+                        b'h' => args.show_filename = Some(false),
+                        b'l' => args.list = Some(ListKind::WithMatches),
+                        b'L' => args.list = Some(ListKind::WithoutMatches),
+                        _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
+                    }
                 }
             }
-        } else {
-            operands.push(arg);
         }
+        let mut operands = operands.into_iter();
+        args.pattern = operands.next().ok_or("expect PATTERN [FILE]")?;
+        args.files = operands.map(PathBuf::from).collect();
+        if args.files.is_empty() {
+            args.files.push("-".into());
+        }
+        Ok(args)
     }
-    let mut operands = operands.into_iter();
-    args.pattern = operands.next().ok_or("expect PATTERN [FILE]")?;
-    args.files = operands.map(PathBuf::from).collect();
-    if args.files.is_empty() {
-        args.files.push(PathBuf::from("-"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn option_order_and_literal_operands_are_preserved() {
+        let args = Args::parse(
+            [
+                "-lH",
+                "--files-without-match",
+                "--no-filename",
+                "--",
+                "--label",
+                "-n",
+            ]
+            .map(Into::into),
+        )
+        .unwrap();
+        assert_eq!(args.list, Some(ListKind::WithoutMatches));
+        assert_eq!(args.show_filename, Some(false));
+        assert_eq!(args.pattern, "--label");
+        assert_eq!(args.files, [PathBuf::from("-n")]);
     }
-    if !args.fixed_strings
-        && args
-            .pattern
-            .as_bytes()
-            .iter()
-            .any(|b| b".[*^$\\".contains(b))
-    {
-        return Err("basic regular expressions are pending; use -F for literal text".into());
-    }
-    Ok(args)
 }

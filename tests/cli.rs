@@ -9,14 +9,23 @@ mod rgrep_cli_tests {
     fn run(program: &str, args: &[&str], input: &[u8]) -> Output {
         let mut child = Command::new(program)
             .arg0("rgrep")
+            .env("LC_ALL", "C")
+            .env_remove("POSIXLY_CORRECT")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().unwrap()
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if let Err(e) = stdin.write_all(input) {
+                    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                }
+            });
+            child.wait_with_output().unwrap()
+        })
     }
 
     #[track_caller]
@@ -244,8 +253,7 @@ mod rgrep_cli_tests {
         compare(&["--label=God", "-Hn", "x"], b"y\nz\n", 1);
         compare(&["--label=God", "-Hnv", "x"], b"x\ny\nz\n", 0);
         compare(&["--label=God", "-H", "--label=Gog", "x"], b"x\ny\nz\n", 0);
-        // 下面的case会失败，但是命令行执行时正确，暂未查明。
-        // compare(&["--label God", "-H", "x"], b"x\ny\nz\n", 0);
+        compare(&["--label", "God", "-H", "x"], b"x\ny\nz\n", 0);
         compare(
             &["--label=stdin", "-n", "Rust", "-", "tests/data/lines.txt"],
             b"Rust\n",

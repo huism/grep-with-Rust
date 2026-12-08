@@ -27,6 +27,10 @@
 - [x] 列出匹配行/不匹配行的输入 `-L/--files-without-match` `-l/--files-with-matches`
 - [ ] ....
 
+## 代码结构
+
+[怎样在 rgrep 中添加选项](docs/ARCHITECTURE.md) 以文件列表模式为例，说明各模块的职责、选项组合的处理位置和回归测试方法。
+
 ## 静态检查
 
 ```bash

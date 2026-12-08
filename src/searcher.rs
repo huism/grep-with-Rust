@@ -1,149 +1,83 @@
-use std::{
-    ffi::OsString,
-    io::{self, BufRead, Write},
-    path::Path,
-};
+use crate::matcher::Matcher;
+use std::io::{self, BufRead};
 
-use crate::{args, flavor::GrepFlavor};
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScanMode {
+    All,
+    FirstSelected,
+}
 
-pub fn search(
+pub struct SearchResult {
+    pub selected_count: u64,
+    pub read_error: Option<io::Error>,
+}
+
+/// Read one input. A read error preserves the partial result. A callback
+/// error (e.g. stdout is full) stops the scan and propagates to the caller.
+pub fn scan(
     mut input: impl BufRead,
-    mut output: impl Write,
-    pattern: &[u8],
-    search_opts: &SearchOptions,
-) -> io::Result<bool> {
-    let patterns: Vec<&[u8]> = pattern.split(|&byte| byte == b'\n').collect();
-    let mut found = false;
+    matcher: &Matcher<'_>,
+    mode: ScanMode,
+    mut on_selected: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<SearchResult> {
     let mut line = Vec::new();
-    let mut line_number = 0_u64;
-    let mut selected_count = 0_u64;
-
-    loop {
+    let mut number = 0;
+    let mut selected_count = 0;
+    let read_error = loop {
         line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
-            break;
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => break None,
+            Ok(_) => {}
+            Err(err) => break Some(err),
         }
-        line_number += 1;
+        number += 1;
         let text = line.strip_suffix(b"\n").unwrap_or(&line);
-        let selected = patterns
-            .iter()
-            .any(|p| p.is_empty() || text.windows(p.len()).any(|window| window == *p));
-
-        let selected = selected != search_opts.invert_match;
-        if selected {
-            found = true;
-
-            if search_opts.count {
-                selected_count += 1;
+        if matcher.selects(text) {
+            selected_count += 1;
+            on_selected(number, text)?;
+            if mode == ScanMode::FirstSelected {
+                break None;
             }
-            if search_opts.files_with_matches {
-                break;
-            }
-            if search_opts.files_without_matches {
-                continue;
-            }
-            if search_opts.count {
-                continue;
-            }
-            if search_opts.show_filename() {
-                write!(output, "{}:", search_opts.get_filename())?;
-            }
-            if search_opts.line_number {
-                write!(output, "{line_number}:")?;
-            }
-            output.write_all(text)?;
-            output.write_all(b"\n")?;
         }
-    }
-    if search_opts.show_count() {
-        if search_opts.show_filename() {
-            write!(output, "{}:", search_opts.get_filename())?;
-        }
-        writeln!(output, "{selected_count}")?;
-    }
-
-    if (search_opts.files_with_matches && found) || (search_opts.files_without_matches && !found) {
-        writeln!(output, "{}", search_opts.get_filename())?;
-    }
-
-    Ok(if search_opts.count {
-        selected_count > 0
-    } else {
-        found
+    };
+    Ok(SearchResult {
+        selected_count,
+        read_error,
     })
 }
 
-#[derive(Default)]
-#[allow(dead_code)]
-pub struct SearchOptions {
-    filename: Option<String>,
-    files_count: usize,
-
-    line_number: bool,
-    fixed_strings: bool,
-    invert_match: bool,
-    count: bool,
-    show_filename: Option<bool>,
-    label: Option<OsString>,
-    files_with_matches: bool,
-    files_without_matches: bool,
-}
-#[allow(dead_code)]
-impl SearchOptions {
-    pub fn new() -> SearchOptions {
-        SearchOptions::default()
-    }
-
-    pub fn set_filename(mut self, path: &Path) -> Self {
-        self.filename = match path == Path::new("-") {
-            true => {
-                if let Some(label) = &self.label {
-                    Some(label.clone().as_os_str().to_string_lossy().to_string())
-                } else {
-                    Some("(standard input)".to_string())
-                }
-            }
-            false => Some(path.as_os_str().to_string_lossy().to_string()),
-        };
-        self
-    }
-
-    fn get_filename(&self) -> &str {
-        match &self.filename {
-            Some(filename) => filename,
-            None => {
-                eprintln!("Not parse filename");
-                ""
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Cursor, Read};
+    struct FailedRead;
+    impl Read for FailedRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("input failed"))
         }
     }
-    fn show_filename(&self) -> bool {
-        self.show_filename == Some(true) || (self.show_filename.is_none() && self.files_count > 1)
-    }
-    fn show_count(&self) -> bool {
-        match GrepFlavor::current() {
-            GrepFlavor::Bsd => self.count,
-            GrepFlavor::Gnu => {
-                self.count && !self.files_with_matches && !self.files_without_matches
-            }
-        }
-    }
-}
 
-impl From<&args::Args> for SearchOptions {
-    fn from(args: &args::Args) -> Self {
-        SearchOptions {
-            filename: None,
-            files_count: args.files.len(),
+    #[test]
+    fn a_late_read_error_preserves_the_count_of_complete_lines() {
+        let input = Cursor::new(b"hit\nmiss\nhit\n").chain(FailedRead);
+        let matcher = Matcher::compile(b"hit", true, false).unwrap();
+        let mut numbers = Vec::new();
+        let result = scan(BufReader::new(input), &matcher, ScanMode::All, |n, _| {
+            numbers.push(n);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(result.selected_count, 2);
+        assert_eq!(result.read_error.unwrap().kind(), io::ErrorKind::Other);
+    }
 
-            fixed_strings: args.fixed_strings,
-            line_number: args.line_number,
-            invert_match: args.invert_match,
-            count: args.count,
-            show_filename: args.show_filename,
-            label: args.label.clone(),
-            files_with_matches: args.files_with_matches,
-            files_without_matches: args.files_without_match,
-        }
+    #[test]
+    fn callback_failure_is_not_an_input_error() {
+        let matcher = Matcher::compile(b"", true, false).unwrap();
+        let result = scan(&b"x\n"[..], &matcher, ScanMode::All, |_, _| {
+            Err(io::ErrorKind::BrokenPipe.into())
+        });
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
     }
 }
