@@ -22,20 +22,28 @@ impl<'a> SearchPlan<'a> {
             args.fixed_strings,
             args.invert_match,
         )?;
-        let mode = match args.list {
-            Some(kind) => OutputMode::Files {
-                kind,
-                include_count: flavor == GrepFlavor::Bsd && args.count,
-            },
-            None if args.count => OutputMode::Count,
-            None => OutputMode::Lines {
-                numbered: args.line_number,
-            },
+        let mode = if args.quiet {
+            OutputMode::Quiet
+        } else {
+            match args.list {
+                Some(kind) => OutputMode::Files {
+                    kind,
+                    include_count: flavor == GrepFlavor::Bsd && args.count,
+                },
+                None if args.count => OutputMode::Count,
+                None => OutputMode::Lines {
+                    numbered: args.line_number,
+                },
+            }
         };
-        let scan = match (args.list, flavor) {
-            (Some(ListKind::WithMatches), _)
-            | (Some(ListKind::WithoutMatches), GrepFlavor::Gnu) => ScanMode::FirstSelected,
-            _ => ScanMode::All,
+        let scan = if args.quiet {
+            ScanMode::FirstSelected
+        } else {
+            match (args.list, flavor) {
+                (Some(ListKind::WithMatches), _)
+                | (Some(ListKind::WithoutMatches), GrepFlavor::Gnu) => ScanMode::FirstSelected,
+                _ => ScanMode::All,
+            }
         };
         Ok(Self {
             matcher,

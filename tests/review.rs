@@ -366,3 +366,54 @@ fn read_diagnostic_precedes_buffered_count_when_streams_are_merged() {
     assert_eq!(status.code(), Some(2));
     assert_eq!(fs::read(path).unwrap(), b"rgrep: d: Is a directory\n0\n");
 }
+
+#[test]
+fn quiet_exits_on_first_selected_line_even_after_input_errors() {
+    let f = Fixture::new();
+    for flag in ["-q", "--quiet", "--silent", "-lqc", "-qL"] {
+        expect(
+            f.cmd(&[flag, "hit", "a", "absent"]).output().unwrap(),
+            0,
+            b"",
+            b"",
+        );
+        expect(
+            f.cmd(&[flag, "hit", "absent", "a"]).output().unwrap(),
+            0,
+            b"",
+            b"rgrep: absent: No such file or directory\n",
+        );
+        expect(f.cmd(&[flag, "hit", "b"]).output().unwrap(), 1, b"", b"");
+    }
+    expect(
+        feed(f.cmd(&["--", "--silent"]), b"--silent\n"),
+        0,
+        b"--silent\n",
+        b"",
+    );
+}
+
+#[test]
+fn suppress_input_diagnostics_without_hiding_search_outcomes() {
+    let f = Fixture::new();
+    expect(
+        f.cmd(&["-sq", "hit", "absent", "a"]).output().unwrap(),
+        0,
+        b"",
+        b"",
+    );
+    expect(
+        f.cmd(&["-qs", "hit", "absent", "b"]).output().unwrap(),
+        2,
+        b"",
+        b"",
+    );
+    expect(
+        f.cmd(&["--no-messages", "hit", "absent", "a"])
+            .output()
+            .unwrap(),
+        2,
+        b"a:hit\n",
+        b"",
+    );
+}

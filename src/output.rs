@@ -3,6 +3,7 @@ use std::io::{self, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputMode {
+    Quiet,
     Lines { numbered: bool },
     Count,
     Files { kind: ListKind, include_count: bool },

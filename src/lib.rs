@@ -40,7 +40,9 @@ pub fn run() -> Result<ExitCode, String> {
         let reader = match source.open(destination.as_ref()) {
             Ok(reader) => reader,
             Err(err) => {
-                input_error(name, &reason(&err));
+                if !args.no_messages {
+                    input_error(name, &reason(&err));
+                }
                 had_error = true;
                 continue;
             }
@@ -55,8 +57,13 @@ pub fn run() -> Result<ExitCode, String> {
         };
         let result = search_input(&plan, reader, &mut *out, name).map_err(write_error)?;
         if let Some(err) = result.read_error {
-            input_error(name, &reason(&err));
+            if !args.no_messages {
+                input_error(name, &reason(&err));
+            }
             had_error = true;
+        }
+        if args.quiet && result.selected_count > 0 {
+            return Ok(ExitCode::SUCCESS);
         }
         selected |= result.selected_count > 0;
         out.flush().map_err(write_error)?;
