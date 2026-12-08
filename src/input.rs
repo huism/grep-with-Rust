@@ -2,10 +2,7 @@ use std::{
     ffi::OsStr,
     fs::{File, Metadata},
     io::{self, BufReader},
-    os::{
-        fd::AsFd,
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    },
+    os::{fd::AsFd, unix::fs::MetadataExt},
     path::Path,
 };
 
@@ -19,12 +16,8 @@ pub enum Input<'a> {
 }
 
 impl<'a> Input<'a> {
-    pub fn new(path: &'a Path, label: Option<&'a OsStr>) -> Self {
-        if path.as_os_str().as_bytes() == b"-" {
-            Self::Stdin(label.unwrap_or(OsStr::new("(standard input)")))
-        } else {
-            Self::File(path)
-        }
+    pub fn stdin(label: Option<&'a OsStr>) -> Self {
+        Self::Stdin(label.unwrap_or(OsStr::new("(standard input)")))
     }
     pub fn name(&self) -> &'a OsStr {
         match self {

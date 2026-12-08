@@ -1,0 +1,53 @@
+Usage: rgrep [OPTION]... PATTERNS [FILE]...
+Search records from files or standard input. Options:
+  -G, --basic-regexp
+  -E, --extended-regexp
+  -F, --fixed-regexp
+  -F, --fixed-strings
+  -P, --perl-regexp
+  -A, --after-context
+  -B, --before-context
+      --binary-files
+  -b, --byte-offset
+  -U, --binary
+      --color
+      --colour
+  -C, --context
+  -c, --count
+  -D, --devices
+  -d, --directories
+      --exclude
+      --exclude-from
+      --exclude-dir
+  -f, --file
+  -l, --files-with-matches
+  -L, --files-without-match
+      --group-separator
+      --help
+      --include
+  -i, --ignore-case
+  -T, --initial-tab
+  -v, --invert-match
+      --label
+      --line-buffered
+  -n, --line-number
+  -x, --line-regexp
+  -m, --max-count
+      --no-ignore-case
+  -h, --no-filename
+      --no-group-separator
+  -s, --no-messages
+  -Z, --null
+  -z, --null-data
+  -o, --only-matching
+  -q, --quiet
+  -r, --recursive
+  -R, --dereference-recursive
+  -e, --regexp
+  -q, --silent
+  -a, --text
+  -u, --unix-byte-offsets
+  -V, --version
+  -H, --with-filename
+  -w, --word-regexp
+Exit status: 0 selected, 1 no selected records, 2 error.

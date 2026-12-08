@@ -2,79 +2,50 @@ use crate::{
     args::{Args, ListKind},
     flavor::GrepFlavor,
     matcher::Matcher,
-    output::{OutputFormat, OutputMode},
-    searcher::ScanMode,
 };
-use std::os::unix::ffi::OsStrExt;
-
-/// Resolve option precedence and platform differences once, before opening inputs.
-pub struct SearchPlan<'a> {
-    pub matcher: Matcher<'a>,
-    pub scan: ScanMode,
-    pub output: OutputFormat,
-    pub skip_inputs: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Lines,
+    Count,
+    Files(ListKind),
+    Quiet,
 }
-
+pub struct SearchPlan<'a> {
+    pub args: &'a Args,
+    pub matcher: Matcher,
+    pub mode: OutputMode,
+    pub prior_count: bool,
+    pub utf: bool,
+    pub early_list: bool,
+}
 impl<'a> SearchPlan<'a> {
-    pub fn compile(args: &'a Args, flavor: GrepFlavor) -> Result<Self, String> {
-        let matcher = Matcher::compile(
-            args.pattern.as_bytes(),
-            args.fixed_strings,
-            args.invert_match,
-        )?;
-        let mode = if args.quiet {
+    pub fn compile(a: &'a Args, flavor: GrepFlavor) -> Result<Self, String> {
+        let mode = if a.quiet {
             OutputMode::Quiet
+        } else if let Some(kind) = a.list {
+            OutputMode::Files(kind)
+        } else if a.count {
+            OutputMode::Count
         } else {
-            match args.list {
-                Some(kind) => OutputMode::Files {
-                    kind,
-                    include_count: flavor == GrepFlavor::Bsd && args.count,
-                },
-                None if args.count => OutputMode::Count,
-                None => OutputMode::Lines {
-                    numbered: args.line_number,
-                },
-            }
-        };
-        let scan = if args.quiet {
-            ScanMode::FirstSelected
-        } else {
-            match (args.list, flavor) {
-                (Some(ListKind::WithMatches), _)
-                | (Some(ListKind::WithoutMatches), GrepFlavor::Gnu) => ScanMode::FirstSelected,
-                _ => ScanMode::All,
-            }
+            OutputMode::Lines
         };
         Ok(Self {
-            matcher,
-            scan,
-            output: OutputFormat {
-                mode,
-                prefix: args.show_filename.unwrap_or(args.files.len() > 1),
-            },
-            skip_inputs: flavor == GrepFlavor::Gnu
-                && args.invert_match
-                && args.pattern.is_empty()
-                && args.list != Some(ListKind::WithoutMatches),
+            args: a,
+            matcher: Matcher::compile(a)?,
+            mode,
+            prior_count: a.count && a.list.is_some() && !a.quiet && flavor == GrepFlavor::Bsd,
+            utf: crate::matcher::utf8(),
+            early_list: flavor == GrepFlavor::Gnu || a.list == Some(ListKind::WithMatches),
         })
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn count_and_list_without_matches_resolve_per_flavor() {
-        let args = Args::parse(["-Lc", "hit", "a", "b"].map(Into::into)).unwrap();
-        for (flavor, scan, expected) in [
-            (GrepFlavor::Gnu, ScanMode::FirstSelected, &b"b\n"[..]),
-            (GrepFlavor::Bsd, ScanMode::All, &b"b:0\nb\n"[..]),
-        ] {
-            let plan = SearchPlan::compile(&args, flavor).unwrap();
-            assert_eq!(plan.scan, scan);
-            let mut out = Vec::new();
-            plan.output.finish_input(&mut out, b"b", 0).unwrap();
-            assert_eq!(out, expected);
-        }
+    pub fn skip_inputs(&self) -> bool {
+        let a = self.args;
+        self.mode != OutputMode::Files(ListKind::WithoutMatches)
+            && ((!a.invert_match && a.patterns.is_empty())
+                || (a.invert_match
+                    && !a.word
+                    && !a.whole
+                    && !a.patterns.is_empty()
+                    && a.patterns.iter().all(Vec::is_empty)))
     }
 }

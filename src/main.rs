@@ -8,6 +8,7 @@ fn main() -> ExitCode {
     // SAFETY: at CLI startup, install the system default (no Rust handler).
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::setlocale(libc::LC_ALL, c"".as_ptr());
     }
     match rgrep::run() {
         Ok(status) => status,

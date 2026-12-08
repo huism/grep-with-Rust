@@ -417,3 +417,22 @@ fn suppress_input_diagnostics_without_hiding_search_outcomes() {
         b"",
     );
 }
+
+#[test]
+fn max_count_one_allows_bounded_append_and_recursive_dash_is_a_file() {
+    let f = Fixture::new();
+    let out = f
+        .cmd(&["-m1", "hit", "a"])
+        .stdout(f.append_to_a())
+        .output()
+        .unwrap();
+    expect(out, 0, b"", b"");
+    assert_eq!(fs::read(f.0.join("a")).unwrap(), b"hit\nhit\n");
+    fs::write(f.0.join("-"), b"file only\n").unwrap();
+    expect(
+        feed(f.cmd(&["-r", "only"]), b"stdin only\n"),
+        0,
+        b"-:file only\n",
+        b"",
+    );
+}

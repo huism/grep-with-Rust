@@ -1,109 +1,172 @@
 use std::{
     ffi::OsStr,
-    io::{self, BufRead, BufWriter, Write},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
     os::unix::ffi::OsStrExt,
     process::ExitCode,
 };
-
 mod args;
+mod color;
 mod flavor;
 mod input;
 mod matcher;
 mod output;
 mod plan;
+mod regex_engine;
 mod searcher;
-
+mod selection;
+mod walk;
 use args::Args;
-use flavor::GrepFlavor;
 use input::Input;
-use output::OutputMode;
-use plan::SearchPlan;
+use plan::{OutputMode, SearchPlan};
 
 pub fn run() -> Result<ExitCode, String> {
-    let args = Args::parse(std::env::args_os().skip(1))?;
-    let plan = SearchPlan::compile(&args, GrepFlavor::current())?;
-    if plan.skip_inputs {
+    let args = match Args::parse(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            if e.2 {
+                let _ = writeln!(io::stderr().lock(), "{}", e.0);
+            } else {
+                diagnostic(e.0.as_bytes())
+            }
+            return Ok(ExitCode::from(e.1));
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    if args.version {
+        writeln!(
+            stdout,
+            "rgrep {} (PCRE2 {})",
+            env!("CARGO_PKG_VERSION"),
+            regex_engine::pcre_version()
+        )
+        .map_err(write_error)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.help {
+        stdout
+            .write_all(include_bytes!("help.txt"))
+            .map_err(write_error)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.limit == Some(0) {
         return Ok(ExitCode::from(1));
     }
-
-    let mut stdout = io::stdout().lock();
-    let destination = if matches!(plan.output.mode, OutputMode::Lines { .. }) {
+    let plan = SearchPlan::compile(&args, flavor::GrepFlavor::current())?;
+    if plan.skip_inputs() {
+        return Ok(ExitCode::from(1));
+    }
+    let theme = color::Theme::from_env(&args);
+    let dest = if plan.mode == OutputMode::Lines && args.limit != Some(1) {
         input::regular_file_metadata(&stdout).map_err(write_error)?
     } else {
         None
     };
-    let mut selected = false;
-    let mut had_error = false;
-    for path in &args.files {
-        let source = Input::new(path, args.label.as_deref());
-        let name = source.name();
-        let reader = match source.open(destination.as_ref()) {
-            Ok(reader) => reader,
-            Err(err) => {
+    let mut found = false;
+    let mut failed = false;
+    let mut group = false;
+    for e in walk::Walk::new(&args) {
+        let (source, auto_prefix) = match &e {
+            walk::Entry::Stdin(p) => (Input::stdin(args.label.as_deref()), *p),
+            walk::Entry::File(path, p) => (Input::File(path), *p),
+            walk::Entry::Error(path, e) => {
                 if !args.no_messages {
-                    input_error(name, &reason(&err));
+                    input_error(path.as_os_str(), &reason(e))
                 }
-                had_error = true;
+                failed = true;
+                continue;
+            }
+            walk::Entry::Cycle(path) => {
+                if !args.no_messages {
+                    input_error(path.as_os_str(), "warning: recursive directory loop")
+                }
                 continue;
             }
         };
-        let mut buffered;
-        let out: &mut dyn Write = match source {
-            Input::Stdin(_) => &mut stdout,
-            Input::File(_) => {
-                buffered = BufWriter::new(&mut stdout);
-                &mut buffered
+        let name = source.name();
+        let mut reader = match source.open(dest.as_ref()) {
+            Ok(r) => r,
+            Err(e) => {
+                if !args.no_messages {
+                    input_error(name, &reason(&e))
+                }
+                failed = true;
+                continue;
             }
         };
-        let result = search_input(&plan, reader, &mut *out, name).map_err(write_error)?;
-        if let Some(err) = result.read_error {
+        let md = reader.get_ref().metadata().map_err(|e| reason(&e))?;
+        let start = if matches!(source, Input::Stdin(_)) && args.limit.is_some() && md.is_file() {
+            Some(reader.stream_position().map_err(|e| reason(&e))?)
+        } else {
+            None
+        };
+        let width = if !args.tab {
+            0
+        } else if md.is_file() {
+            md.len().max(1).ilog10() as usize + 1
+        } else {
+            19
+        };
+        let mut out = BufWriter::new(&mut stdout);
+        let mut writer = output::Output {
+            w: &mut out,
+            plan: &plan,
+            theme: theme.as_ref(),
+            name: name.as_bytes(),
+            show: args.show_filename.unwrap_or(auto_prefix),
+            width,
+            encoding_error: false,
+        };
+        let result = searcher::scan(&mut reader, &mut writer, &mut group).map_err(write_error)?;
+        if let Some(e) = result.read_error {
             if !args.no_messages {
-                input_error(name, &reason(&err));
+                input_error(name, &reason(&e))
             }
-            had_error = true;
+            failed = true
         }
-        if args.quiet && result.selected_count > 0 {
-            return Ok(ExitCode::SUCCESS);
+        if result.binary {
+            input_error(name, "binary file matches")
         }
-        selected |= result.selected_count > 0;
+        if let (Some(start), Some(end)) = (start, result.resume)
+            && !args.quiet
+            && args.list.is_none()
+        {
+            reader
+                .seek(SeekFrom::Start(start + end))
+                .map_err(|e| reason(&e))?;
+        }
+        if result.selected_count > 0 {
+            if args.quiet {
+                return Ok(ExitCode::SUCCESS);
+            }
+            found = true
+        }
         out.flush().map_err(write_error)?;
     }
-    Ok(if had_error {
+    Ok(if failed {
         ExitCode::from(2)
-    } else if selected {
+    } else if found {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     })
 }
-
-fn search_input(
-    plan: &SearchPlan<'_>,
-    reader: impl BufRead,
-    mut out: impl Write,
-    name: &OsStr,
-) -> io::Result<searcher::SearchResult> {
-    let name = name.as_bytes();
-    let result = searcher::scan(reader, &plan.matcher, plan.scan, |n, line| {
-        plan.output.selected_line(&mut out, name, n, line)
-    })?;
-    plan.output
-        .finish_input(&mut out, name, result.selected_count)?;
-    Ok(result)
-}
-
-fn reason(error: &io::Error) -> String {
-    let msg = error.to_string();
-    msg.split(" (os error ").next().unwrap_or(&msg).to_owned()
-}
-fn write_error(error: io::Error) -> String {
-    format!("write error: {}", reason(&error))
-}
-
-fn input_error(name: &OsStr, message: &str) {
-    let mut stderr = io::stderr().lock();
-    let _ = stderr
+pub(crate) fn diagnostic(s: &[u8]) {
+    let mut w = io::stderr().lock();
+    let _ = w
         .write_all(b"rgrep: ")
-        .and_then(|()| stderr.write_all(name.as_bytes()))
-        .and_then(|()| writeln!(stderr, ": {message}"));
+        .and_then(|()| w.write_all(s))
+        .and_then(|()| w.write_all(b"\n"));
+}
+fn input_error(name: &OsStr, s: &str) {
+    let mut m = name.as_bytes().to_vec();
+    m.extend(b": ");
+    m.extend(s.as_bytes());
+    diagnostic(&m)
+}
+fn reason(e: &io::Error) -> String {
+    let s = e.to_string();
+    s.split(" (os error ").next().unwrap_or(&s).to_owned()
+}
+fn write_error(e: io::Error) -> String {
+    format!("write error: {}", reason(&e))
 }

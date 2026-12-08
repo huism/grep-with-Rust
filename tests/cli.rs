@@ -83,14 +83,9 @@ mod rgrep_cli_tests {
     }
 
     #[test]
-    fn plain_text_from_bre_is_reported() {
-        let result = run(env!("CARGO_BIN_EXE_rgrep"), &["R.ust"], b"Rust\n");
-        assert_eq!(result.status.code(), Some(2));
-        assert!(result.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("basic regular expressions are pending")
-        );
+    fn basic_regex_is_enabled_by_default() {
+        compare(&["R.st"], b"Rust\n", 0);
+        compare(&["R.ust"], b"Rust\n", 1);
     }
 
     #[test]
@@ -102,7 +97,7 @@ mod rgrep_cli_tests {
         );
         assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported option"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid option"));
     }
 
     #[test]

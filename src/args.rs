@@ -1,21 +1,98 @@
 use std::{
     ffi::{OsStr, OsString},
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::PathBuf,
 };
 
+pub const USAGE: &str =
+    "Usage: rgrep [OPTION]... PATTERNS [FILE]...\nTry 'rgrep --help' for more information.";
+// Order is observable in getopt's ambiguity diagnostics. Aliases share a key.
+const OPTIONS: &[(&str, u8)] = &[
+    ("basic-regexp", b'G'),
+    ("extended-regexp", b'E'),
+    ("fixed-regexp", b'F'),
+    ("fixed-strings", b'F'),
+    ("perl-regexp", b'P'),
+    ("after-context", b'A'),
+    ("before-context", b'B'),
+    ("binary-files", 1),
+    ("byte-offset", b'b'),
+    ("binary", b'U'),
+    ("context", b'C'),
+    ("color", 2),
+    ("colour", 2),
+    ("count", b'c'),
+    ("devices", b'D'),
+    ("directories", b'd'),
+    ("exclude", 3),
+    ("exclude-from", 4),
+    ("exclude-dir", 5),
+    ("file", b'f'),
+    ("files-with-matches", b'l'),
+    ("files-without-match", b'L'),
+    ("group-separator", 6),
+    ("help", 7),
+    ("include", 8),
+    ("ignore-case", b'i'),
+    ("initial-tab", b'T'),
+    ("invert-match", b'v'),
+    ("label", 9),
+    ("line-buffered", 10),
+    ("line-number", b'n'),
+    ("line-regexp", b'x'),
+    ("max-count", b'm'),
+    ("no-ignore-case", 11),
+    ("no-filename", b'h'),
+    ("no-group-separator", 12),
+    ("no-messages", b's'),
+    ("null", b'Z'),
+    ("null-data", b'z'),
+    ("only-matching", b'o'),
+    ("quiet", b'q'),
+    ("recursive", b'r'),
+    ("dereference-recursive", b'R'),
+    ("regexp", b'e'),
+    ("silent", b'q'),
+    ("text", b'a'),
+    ("unix-byte-offsets", b'u'),
+    ("version", b'V'),
+    ("with-filename", b'H'),
+    ("word-regexp", b'w'),
+];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListKind {
     WithMatches,
     WithoutMatches,
 }
-
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Syntax {
+    #[default]
+    Basic,
+    Extended,
+    Fixed,
+    Perl,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Binary {
+    #[default]
+    Detect,
+    Text,
+    Ignore,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Directory {
+    #[default]
+    Read,
+    Skip,
+    Recurse,
+}
 #[derive(Default)]
 pub struct Args {
-    pub pattern: OsString,
+    pub patterns: Vec<Vec<u8>>,
     pub files: Vec<PathBuf>,
+    pub syntax: Syntax,
     pub line_number: bool,
-    pub fixed_strings: bool,
     pub invert_match: bool,
     pub count: bool,
     pub quiet: bool,
@@ -23,86 +100,361 @@ pub struct Args {
     pub show_filename: Option<bool>,
     pub label: Option<OsString>,
     pub list: Option<ListKind>,
+    pub insensitive: bool,
+    pub word: bool,
+    pub whole: bool,
+    pub only: bool,
+    pub offset: bool,
+    pub tab: bool,
+    pub null_name: bool,
+    pub null_data: bool,
+    pub line_buffered: bool,
+    pub limit: Option<u64>,
+    pub before: Option<usize>,
+    pub after: Option<usize>,
+    pub context: Option<usize>,
+    pub separator: Option<Vec<u8>>,
+    pub binary: Binary,
+    pub directory: Directory,
+    pub follow: bool,
+    pub skip_devices: Option<bool>,
+    pub rules: Vec<(bool, Vec<u8>)>,
+    pub exclude_dirs: Vec<Vec<u8>>,
+    pub auto_color: bool,
+    pub color: Option<bool>,
+    pub help: bool,
+    pub version: bool,
 }
-
+pub struct ArgError(pub String, pub u8, pub bool);
+impl From<String> for ArgError {
+    fn from(s: String) -> Self {
+        Self(s, 2, false)
+    }
+}
+impl From<&str> for ArgError {
+    fn from(s: &str) -> Self {
+        s.to_owned().into()
+    }
+}
+impl std::fmt::Debug for ArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+fn usage_error(msg: String) -> ArgError {
+    format!("{msg}\n{USAGE}").into()
+}
+fn needs(key: u8) -> bool {
+    matches!(
+        key,
+        1 | 3 | 4 | 5 | 6 | 8 | 9 | b'A' | b'B' | b'C' | b'D' | b'd' | b'e' | b'f' | b'm'
+    )
+}
+fn long(arg: &[u8]) -> Result<(u8, &str, Option<&[u8]>), ArgError> {
+    let (name, value) = arg.split_once_byte(b'=');
+    let name = String::from_utf8_lossy(name);
+    let matches: Vec<_> = OPTIONS
+        .iter()
+        .filter(|(n, _)| n.starts_with(name.as_ref()))
+        .collect();
+    let chosen = matches
+        .iter()
+        .find(|(n, _)| *n == name)
+        .copied()
+        .or_else(|| {
+            matches
+                .first()
+                .copied()
+                .filter(|(_, key)| matches.iter().all(|o| o.1 == *key))
+        });
+    if let Some(&(n, k)) = chosen {
+        if value.is_some() && !needs(k) && k != 2 {
+            return Err(usage_error(format!(
+                "option '--{n}' doesn't allow an argument"
+            )));
+        }
+        return Ok((k, n, value));
+    }
+    if matches.is_empty() {
+        return Err(usage_error(format!(
+            "unrecognized option '--{}'",
+            String::from_utf8_lossy(arg)
+        )));
+    }
+    let mut keys = Vec::new();
+    let mut list = Vec::new();
+    for (n, k) in matches {
+        if keys.is_empty() || keys[0] != *k {
+            keys.push(*k);
+            list.push(format!("'--{n}'"));
+        }
+    }
+    Err(usage_error(format!(
+        "option '--{name}' is ambiguous; possibilities: {}",
+        list.join(" ")
+    )))
+}
+trait SplitByte {
+    fn split_once_byte(&self, b: u8) -> (&[u8], Option<&[u8]>);
+}
+impl SplitByte for [u8] {
+    fn split_once_byte(&self, b: u8) -> (&[u8], Option<&[u8]>) {
+        self.iter()
+            .position(|v| *v == b)
+            .map_or((self, None), |i| (&self[..i], Some(&self[i + 1..])))
+    }
+}
+fn read_patterns(name: &[u8]) -> Result<Vec<Vec<u8>>, ArgError> {
+    let mut data = Vec::new();
+    let res = if name == b"-" {
+        io::stdin().lock().read_to_end(&mut data)
+    } else {
+        std::fs::File::open(OsStr::from_bytes(name)).and_then(|mut f| f.read_to_end(&mut data))
+    };
+    res.map_err(|e| format!("{}: {}", String::from_utf8_lossy(name), crate::reason(&e)))?;
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(data
+        .strip_suffix(b"\n")
+        .unwrap_or(&data)
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect())
+}
 impl Args {
-    /// Parse operands and options in command-line order, excluding argv[0].
-    pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
-        let mut args = Self::default();
-        let mut accept_options = true;
+    pub fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Self, ArgError> {
+        let mut opt = Self {
+            separator: Some(b"--".to_vec()),
+            ..Self::default()
+        };
         let mut operands = Vec::new();
+        let mut options = true;
+        let mut explicit = false;
+        let mut syntax = None;
         let mut iter = argv.into_iter();
+        let posix = std::env::var_os("POSIXLY_CORRECT").is_some();
         while let Some(arg) = iter.next() {
             let bytes = arg.as_bytes();
-            if !accept_options || bytes == b"-" || !bytes.starts_with(b"-") {
+            if !options || bytes == b"-" || !bytes.starts_with(b"-") {
                 operands.push(arg);
-            } else if bytes == b"--" {
-                accept_options = false;
-            } else if bytes == b"--label" {
-                args.label = Some(iter.next().ok_or("option '--label' requires an argument")?);
-            } else if let Some(label) = bytes.strip_prefix(b"--label=") {
-                args.label = Some(OsStr::from_bytes(label).into());
-            } else {
-                let flags: &[u8] = match bytes {
-                    b"--fixed-strings" => b"F",
-                    b"--line-number" => b"n",
-                    b"--invert-match" => b"v",
-                    b"--quiet" | b"--silent" => b"q",
-                    b"--no-messages" => b"s",
-                    b"--count" => b"c",
-                    b"--with-filename" => b"H",
-                    b"--no-filename" => b"h",
-                    b"--files-with-matches" => b"l",
-                    b"--files-without-match" => b"L",
-                    _ => &bytes[1..],
-                };
-                for flag in flags {
-                    match flag {
-                        b'F' => args.fixed_strings = true,
-                        b'n' => args.line_number = true,
-                        b'v' => args.invert_match = true,
-                        b'q' => args.quiet = true,
-                        b's' => args.no_messages = true,
-                        b'c' => args.count = true,
-                        b'H' => args.show_filename = Some(true),
-                        b'h' => args.show_filename = Some(false),
-                        b'l' => args.list = Some(ListKind::WithMatches),
-                        b'L' => args.list = Some(ListKind::WithoutMatches),
-                        _ => return Err(format!("unsupported option '{}'", arg.to_string_lossy())),
+                if posix {
+                    options = false
+                }
+                continue;
+            }
+            if bytes == b"--" {
+                options = false;
+                continue;
+            }
+            let mut idx = 1;
+            while idx < bytes.len() {
+                let mut param = None;
+                let (k, spelling) = if bytes.starts_with(b"--") {
+                    let (k, n, v) = long(&bytes[2..])?;
+                    idx = bytes.len();
+                    param = v.map(ToOwned::to_owned);
+                    (k, format!("--{n}"))
+                } else {
+                    let k = bytes[idx];
+                    if k < 32 {
+                        return Err(usage_error(format!(
+                            "invalid option -- '{}'",
+                            char::from(k)
+                        )));
                     }
+                    idx += 1;
+                    if k.is_ascii_digit() {
+                        let start = idx - 1;
+                        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                            idx += 1
+                        }
+                        opt.context = Some(parse_context(&bytes[start..idx])?);
+                        continue;
+                    }
+                    if needs(k) && idx < bytes.len() {
+                        param = Some(bytes[idx..].to_vec());
+                        idx = bytes.len()
+                    }
+                    (k, format!("-{}", char::from(k)))
+                };
+                if needs(k) && param.is_none() {
+                    param = Some(
+                        iter.next()
+                            .ok_or_else(|| {
+                                usage_error(if spelling.starts_with("--") {
+                                    format!("option '{spelling}' requires an argument")
+                                } else {
+                                    format!("option requires an argument -- '{}'", char::from(k))
+                                })
+                            })?
+                            .as_bytes()
+                            .to_vec(),
+                    )
+                }
+                let v = param.as_deref().unwrap_or_default();
+                match k {
+                    b'G' | b'E' | b'P' | b'F' => {
+                        let m = match k {
+                            b'G' => Syntax::Basic,
+                            b'E' => Syntax::Extended,
+                            b'P' => Syntax::Perl,
+                            _ => Syntax::Fixed,
+                        };
+                        if syntax.is_some_and(|x| x != m) {
+                            return Err("conflicting matchers specified".into());
+                        }
+                        syntax = Some(m);
+                        opt.syntax = m;
+                    }
+                    b'e' => {
+                        explicit = true;
+                        opt.patterns
+                            .extend(v.split(|b| *b == b'\n').map(<[u8]>::to_vec))
+                    }
+                    b'f' => {
+                        explicit = true;
+                        opt.patterns.extend(read_patterns(v)?)
+                    }
+                    b'i' | b'y' => opt.insensitive = true,
+                    11 => opt.insensitive = false,
+                    b'w' => opt.word = true,
+                    b'x' => opt.whole = true,
+                    b'n' => opt.line_number = true,
+                    b'v' => opt.invert_match = true,
+                    b'c' => opt.count = true,
+                    b'q' => opt.quiet = true,
+                    b's' => opt.no_messages = true,
+                    b'H' => opt.show_filename = Some(true),
+                    b'h' => opt.show_filename = Some(false),
+                    b'l' => opt.list = Some(ListKind::WithMatches),
+                    b'L' => opt.list = Some(ListKind::WithoutMatches),
+                    9 => opt.label = Some(OsStr::from_bytes(v).into()),
+                    b'o' => opt.only = true,
+                    b'b' => opt.offset = true,
+                    b'T' => opt.tab = true,
+                    b'Z' => opt.null_name = true,
+                    b'z' => opt.null_data = true,
+                    10 => opt.line_buffered = true,
+                    b'A' => opt.after = Some(parse_context(v)?),
+                    b'B' => opt.before = Some(parse_context(v)?),
+                    b'C' => opt.context = Some(parse_context(v)?),
+                    6 => opt.separator = Some(v.to_vec()),
+                    12 => opt.separator = None,
+                    b'm' => {
+                        let s = std::str::from_utf8(v)
+                            .unwrap_or("")
+                            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+                        if s.trim_start_matches(['-', '+']).is_empty()
+                            || !s
+                                .strip_prefix(['-', '+'])
+                                .unwrap_or(s)
+                                .bytes()
+                                .all(|c| c.is_ascii_digit())
+                        {
+                            return Err("invalid max count".into());
+                        }
+                        opt.limit = if s.starts_with('-') && s[1..].bytes().all(|c| c == b'0') {
+                            Some(0)
+                        } else if s.starts_with('-') {
+                            None
+                        } else {
+                            Some(s.parse().unwrap_or(u64::MAX))
+                        };
+                    }
+                    b'a' => opt.binary = Binary::Text,
+                    b'I' => opt.binary = Binary::Ignore,
+                    1 => {
+                        opt.binary = match v {
+                            b"binary" => Binary::Detect,
+                            b"text" => Binary::Text,
+                            b"without-match" => Binary::Ignore,
+                            _ => return Err("unknown binary-files type".into()),
+                        }
+                    }
+                    b'd' => {
+                        let candidates: Vec<_> = ["read", "recurse", "skip"]
+                            .into_iter()
+                            .filter(|s| s.as_bytes().starts_with(v))
+                            .collect();
+                        opt.directory = match candidates.as_slice() {
+                            ["read"] => Directory::Read,
+                            ["recurse"] => Directory::Recurse,
+                            ["skip"] => Directory::Skip,
+                            _ => {
+                                let why = if candidates.is_empty() {
+                                    "invalid"
+                                } else {
+                                    "ambiguous"
+                                };
+                                return Err(ArgError(
+                                    format!(
+                                        "{why} argument '{}' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\n{USAGE}",
+                                        String::from_utf8_lossy(v)
+                                    ),
+                                    1,
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    b'r' | b'R' => {
+                        opt.directory = Directory::Recurse;
+                        opt.follow = k == b'R'
+                    }
+                    b'D' => {
+                        opt.skip_devices = Some(match v {
+                            b"read" => false,
+                            b"skip" => true,
+                            _ => return Err("unknown devices method".into()),
+                        })
+                    }
+                    3 | 8 => opt.rules.push((k == 8, v.to_vec())),
+                    5 => opt
+                        .exclude_dirs
+                        .push(v.strip_suffix(b"/").unwrap_or(v).to_vec()),
+                    4 => opt
+                        .rules
+                        .extend(read_patterns(v)?.into_iter().map(|p| (false, p))),
+                    2 => match param.as_deref() {
+                        None | Some(b"auto" | b"tty" | b"if-tty") => opt.color = None,
+                        Some(b"always" | b"yes" | b"force") => opt.color = Some(true),
+                        Some(b"never" | b"no" | b"none") => opt.color = Some(false),
+                        _ => opt.help = true,
+                    },
+                    7 => opt.help = true,
+                    b'V' => opt.version = true,
+                    b'U' => {}
+                    b'u' => {
+                        crate::diagnostic(b"warning: --unix-byte-offsets (-u) is obsolete");
+                    }
+                    _ => {
+                        return Err(usage_error(format!(
+                            "invalid option -- '{}'",
+                            char::from(k)
+                        )));
+                    }
+                }
+                if k == 2 && opt.color.is_none() {
+                    opt.auto_color = true;
                 }
             }
         }
         let mut operands = operands.into_iter();
-        args.pattern = operands.next().ok_or("expect PATTERN [FILE]")?;
-        args.files = operands.map(PathBuf::from).collect();
-        if args.files.is_empty() {
-            args.files.push("-".into());
+        if !explicit && !opt.help && !opt.version {
+            let p = operands.next().ok_or(ArgError(USAGE.into(), 2, true))?;
+            opt.patterns
+                .extend(p.as_bytes().split(|b| *b == b'\n').map(<[u8]>::to_vec));
         }
-        Ok(args)
+        opt.files = operands.map(PathBuf::from).collect();
+        Ok(opt)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn option_order_and_literal_operands_are_preserved() {
-        let args = Args::parse(
-            [
-                "-lH",
-                "--files-without-match",
-                "--no-filename",
-                "--",
-                "--label",
-                "-n",
-            ]
-            .map(Into::into),
-        )
-        .unwrap();
-        assert_eq!(args.list, Some(ListKind::WithoutMatches));
-        assert_eq!(args.show_filename, Some(false));
-        assert_eq!(args.pattern, "--label");
-        assert_eq!(args.files, [PathBuf::from("-n")]);
+fn parse_context(v: &[u8]) -> Result<usize, ArgError> {
+    let s = String::from_utf8_lossy(v);
+    if !v.is_empty() && v.iter().all(u8::is_ascii_digit) {
+        Ok(s.parse().unwrap_or(usize::MAX))
+    } else {
+        Err(format!("{s}: invalid context length argument").into())
     }
 }
