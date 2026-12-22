@@ -43,7 +43,7 @@ DONE 仅在该任务目标平台证据齐备时授予。
 | M2-T8 | `-m`（按输入计、`-m0` 短路、上下文窗口交互、非法值） | 中 | M1-T2 | T15/C09–C12/I12/I13/E07/E12 | 差分 | L-DONE |
 | M2-T9 | `-l/-L`（早停、零中发名、`-Z`、混合文件） | 中 | M1-T7 | P05/P06/I13 | 差分 | L-DONE |
 | M2-T10 | `-w`（边界搜索语义）DONE；`-i`：正则路径 REG_ICASE 一致，固定串 ASCII 折叠（Unicode 折叠→M4-T2） | 中 | M1-T3 | W01–W06/M08 | 差分+单测 | L-DONE(-w) / L-DONE(ASCII -i)，UTF-8 -F 折叠 TODO |
-| M2-T11 | 输出缓冲、EPIPE/SIGPIPE 对齐（D11）、`--line-buffered` 效果 | 中 | M2-T1 | 关闭读端管道差分 | 差分（待补） | TODO（当前写错误统一 rc2，与 GNU 141 差异登记 D11） |
+| M2-T11 | 输出缓冲、EPIPE/SIGPIPE 对齐（D11）、`--line-buffered` 效果 | 中 | M2-T1 | 关闭读端管道 + /dev/full + stderr 满差分 | 差分（已补 3 例） | L-DONE（SIGPIPE 恢复默认处置两侧实测 141；写错误一次性诊断+rc2、`-s` 不抑制、stderr 失败忽略均实测；`--line-buffered` 每行刷新已接线，缓冲效果不属字节级差分） |
 | M2-T12 | 颜色（TTY 检测、GREP_COLORS、`--color` 效果与非法值全复现） | 低 | M2-T6 | 伪终端差分 | 差分（待补） | TODO（解析已就位，效果未实现） |
 
 ## M3 平台与文件系统

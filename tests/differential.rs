@@ -441,7 +441,7 @@ fn parse_error_cases() {
     diff_case("E09", &[b"--binary-files=weird", b"x"], b"x\n", &[]);
     diff_case("E10", &[b"-D", b"bogus", b"x"], b"x\n", &[]);
     // 注：`--color=bogus`（GNU 怪癖：打印完整帮助 + rc0）不入差分——本项目
-    // 帮助文本按提示词要求标明自身身份、不冒充 GNU 全文（差异 D11 登记，
+    // 帮助文本按提示词要求标明自身身份、不冒充 GNU 全文（差异 D10 登记，
     // M5-T2 文档阶段复核结构一致性）。
     diff_case("E12", &[b"-m", b"-1", b"x"], b"x\n", &[]); // 负数 → 无限
     diff_case("E13", &[b"-A", b"-1", b"x"], b"x\n", &[]); // 负上下文 → 错误
@@ -468,4 +468,256 @@ fn traversal_and_pcre_are_clear_errors() {
         let text = String::from_utf8_lossy(&ours.stderr);
         assert!(text.contains("not implemented"), "用例 {id}: {text}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// M2-T11：写错误 / SIGPIPE（GNU 3.11 实测登记，差异 D11 处置验证）
+// ---------------------------------------------------------------------------
+
+fn status_str(status: std::process::ExitStatus) -> String {
+    if let Some(sig) = status.signal() {
+        format!("signal:{sig}")
+    } else {
+        format!("code:{}", status.code().unwrap_or(-1))
+    }
+}
+
+/// stdout 以管道运行：读满 `keep` 字节后关闭读端，模拟 `grep 大输出 | head`。
+/// GNU 实测：进程以 SIGPIPE 终止（shell 侧 141）；本方 main.rs 恢复默认处置后
+/// 必须一致。返回（可比较状态, 已读到的前缀字节）。
+fn run_pipe_closed(
+    prog: &Path,
+    args: &[&[u8]],
+    stdin: &[u8],
+    cwd: &Path,
+    keep: usize,
+) -> (String, Vec<u8>) {
+    let mut child = Command::new(prog)
+        .args(args.iter().map(|a| OsStr::from_bytes(a)))
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {:?}: {e}", prog));
+    let stdin_data = stdin.to_vec();
+    let mut cs = child.stdin.take().expect("piped stdin");
+    std::thread::spawn(move || {
+        let _ = cs.write_all(&stdin_data);
+        // drop → 关闭写端（子进程先死后 EPIPE 被忽略）
+    });
+    let mut so = child.stdout.take().expect("piped stdout");
+    let mut head = Vec::new();
+    while head.len() < keep {
+        let mut buf = [0u8; 4096];
+        match so.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&buf[..n]);
+                if head.len() > keep {
+                    head.truncate(keep);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    drop(so); // 关闭读端 → 子进程下一次写触发 SIGPIPE（默认处置）
+    drop(child.stderr.take());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let status = rx
+        .recv_timeout(TIMEOUT)
+        .unwrap_or_else(|_| panic!("子进程超时（SIGPIPE 未触发）: {prog:?}"))
+        .expect("wait");
+    (status_str(status), head)
+}
+
+/// 自定义 stdout/stderr 去向运行一次，返回（可比较状态, stderr 字节）。
+/// stderr 为文件/设备时返回空字节（无法回收内容）。
+fn run_custom(
+    prog: &Path,
+    args: &[&[u8]],
+    stdin: &[u8],
+    cwd: &Path,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> (String, Vec<u8>) {
+    let mut child = Command::new(prog)
+        .args(args.iter().map(|a| OsStr::from_bytes(a)))
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {:?}: {e}", prog));
+    let stdin_data = stdin.to_vec();
+    let mut cs = child.stdin.take().expect("piped stdin");
+    std::thread::spawn(move || {
+        let _ = cs.write_all(&stdin_data);
+    });
+    let es = child.stderr.take();
+    let (txs, rx_status) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = txs.send(child.wait());
+    });
+    let err_rx = es.map(|mut es| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = es.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let status = rx_status
+        .recv_timeout(TIMEOUT)
+        .unwrap_or_else(|_| panic!("子进程超时: {prog:?}"))
+        .expect("wait");
+    let stderr = match err_rx {
+        Some(rx) => rx.recv_timeout(TIMEOUT).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    (status_str(status), stderr)
+}
+
+#[test]
+fn closed_pipe_sigpipe_matches() {
+    // GNU 实测：`grep 大输出 | head` → 进程以 SIGPIPE 终止（PIPESTATUS 141）。
+    // Rust 运行时默认 SIGPIPE=SIG_IGN，main.rs 已恢复默认处置；本用例验证
+    // 两侧同为 signal:13 且被 head 读走的前缀字节一致。
+    let mut stdin_data = Vec::new();
+    for i in 0..200_000u32 {
+        stdin_data.extend_from_slice(format!("line{i} x\n").as_bytes());
+    }
+    let tmp = TempDir::new("sigpipe");
+    let args: Vec<&[u8]> = vec![b"x"];
+    let refg = find_reference();
+    let (ref_status, ref_head) = run_pipe_closed(&refg, &args, &stdin_data, &tmp.0, 100);
+    let (our_status, our_head) =
+        run_pipe_closed(Path::new(our_binary()), &args, &stdin_data, &tmp.0, 100);
+    assert_eq!(
+        ref_status, "signal:13",
+        "参照应以 SIGPIPE 终止: {ref_status}"
+    );
+    assert_eq!(our_status, ref_status, "SIGPIPE 终止状态不一致");
+    assert_eq!(our_head, ref_head, "关闭前缀字节不一致");
+}
+
+/// /dev/full 为 Linux 特有设备；不存在的平台跳过本组用例（参照缺失不允许跳过，
+/// 但设备可用性属环境能力，跳过时打印原因）。
+fn devfull_available() -> bool {
+    Path::new("/dev/full").exists()
+}
+
+fn devfull_stdio() -> Stdio {
+    Stdio::from(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full"),
+    )
+}
+
+#[test]
+fn write_error_devfull_matches() {
+    // GNU 实测：stdout → /dev/full → 一次性 `{prog}: write error:
+    // No space left on device` + rc2；`-s` 不抑制该诊断（P2 探测）；
+    // `-q` 无 stdout 输出 → rc0（P4 探测，另见差分 I06/T08 已覆盖 -q 语义）。
+    if !devfull_available() {
+        eprintln!("skip: /dev/full 在本平台不可用（环境能力，非参照缺失）");
+        return;
+    }
+    let tmp = TempDir::new("devfull");
+    let args: Vec<&[u8]> = vec![b"x"];
+    let refg = find_reference();
+    let (ref_status, ref_err) = run_custom(
+        &refg,
+        &args,
+        b"x\n",
+        &tmp.0,
+        devfull_stdio(),
+        Stdio::piped(),
+    );
+    let (our_status, our_err) = run_custom(
+        Path::new(our_binary()),
+        &args,
+        b"x\n",
+        &tmp.0,
+        devfull_stdio(),
+        Stdio::piped(),
+    );
+    assert_eq!(ref_status, "code:2", "参照应 rc=2: {ref_status}");
+    assert_eq!(our_status, ref_status, "写错误退出码不一致");
+    let ref_n = normalize(&ref_err, &refg);
+    let our_n = normalize(&our_err, Path::new(our_binary()));
+    // 防两侧同为空却“一致”：必须含实测诊断文本
+    let text = String::from_utf8_lossy(&ref_n);
+    assert!(
+        text.contains("write error: No space left on device"),
+        "参照诊断形态异常: {text:?}"
+    );
+    assert_eq!(our_n, ref_n, "写错误诊断不一致");
+}
+
+#[test]
+fn stderr_write_error_does_not_change_rc() {
+    // GNU 实测：stderr 写失败被忽略——P1：缺文件诊断写 /dev/full，错误状态
+    // 仍在 → rc2；P5：无错误源 + stderr→/dev/full → rc0。本方 err 刷新失败
+    // 一律忽略（runner.rs），行为必须一致。
+    if !devfull_available() {
+        eprintln!("skip: /dev/full 在本平台不可用（环境能力，非参照缺失）");
+        return;
+    }
+    let tmp = TempDir::new("stderrfull");
+    let refg = find_reference();
+    // P1：错误源（缺文件）+ stderr→/dev/full → rc2
+    let args1: Vec<&[u8]> = vec![b"x", b"absent-stderrfull"];
+    let r1 = run_custom(
+        &refg,
+        &args1,
+        b"x\n",
+        &tmp.0,
+        Stdio::null(),
+        devfull_stdio(),
+    );
+    let o1 = run_custom(
+        Path::new(our_binary()),
+        &args1,
+        b"x\n",
+        &tmp.0,
+        Stdio::null(),
+        devfull_stdio(),
+    );
+    assert_eq!(r1.0, "code:2", "参照 P1 应 rc=2: {}", r1.0);
+    assert_eq!(o1.0, r1.0, "P1 状态不一致（stderr 失败不应影响 rc）");
+    // P5：无错误源 + stderr→/dev/full → rc0
+    let args2: Vec<&[u8]> = vec![b"x"];
+    let r2 = run_custom(
+        &refg,
+        &args2,
+        b"x\n",
+        &tmp.0,
+        Stdio::null(),
+        devfull_stdio(),
+    );
+    let o2 = run_custom(
+        Path::new(our_binary()),
+        &args2,
+        b"x\n",
+        &tmp.0,
+        Stdio::null(),
+        devfull_stdio(),
+    );
+    assert_eq!(r2.0, "code:0", "参照 P5 应 rc=0: {}", r2.0);
+    assert_eq!(o2.0, r2.0, "P5 状态不一致");
 }

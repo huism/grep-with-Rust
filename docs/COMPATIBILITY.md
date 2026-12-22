@@ -29,7 +29,7 @@
 | D8 | Linux | 长选项缩写：GNU getopt_long 接受无歧义前缀（如 `--line`）；本方仅精确名 | 暂登记；缩写匹配未实现（`--bogus` 类错误行为一致） | M4-T3 |
 | D9 | Linux | 正则错误文案：GNU 用自有引擎文案（如 BRE `[` → `Invalid regular expression`、ERE `(` → `Unmatched ( or \(`）；本方用 glibc regerror 文案（`Unmatched [ or [^` 等），多数不同 | 差分套件暂不覆盖非法正则文案；M4-T5 建立错误码→GNU 文案映射表 | M4-T5 |
 | D10 | Linux | 帮助/版本文本：按提示词要求本项目标明自身身份、不冒充 GNU 全文；`--color=bogus` 怪癖（打印帮助+rc0）已结构复现但文本不同 | 登记为有意差异；M5-T2 文档阶段复核结构一致性 | M5-T2 |
-| D11 | Linux | 写错误/管道关闭：GNU 默认 SIGPIPE 处置（实测 `grep \| head` → 141）；Rust 运行时忽略 SIGPIPE，本方当前统一 rc2 | M2-T11 对齐（评估恢复 SIGPIPE 默认处置） | M2-T11 |
+| D11 | Linux | 写错误/管道关闭：GNU 默认 SIGPIPE 处置（实测 `grep \| head` → 141）；Rust 运行时忽略 SIGPIPE | **已处置**：main.rs 恢复 SIGPIPE 默认处置（shell 两侧实测 PIPESTATUS=141）；stdout 写失败 → 一次性 `{prog}: write error: {strerror}` + rc2（`-s` 不抑制、`-q` 无输出仍 rc0，均实测）；stderr 写失败被忽略（rc 不变，实测）；差分 closed_pipe_sigpipe_matches / write_error_devfull_matches / stderr_write_error_does_not_change_rc | 已处置（M2-T11） |
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | M3-T3 实现（检测范围/消息流/`-a -I --binary-files=` 三态已探测登记） | M3-T3 |
 | D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方当前 lossy 转换 | M3-T5 字节精确化 | M3-T5 |
 
@@ -75,7 +75,7 @@
 | `-P` PCRE | 参照支持（PCRE2 10.46） | **未实现**：明确报错不降级（D2） | X03 | BLOCKED（M4-T1 依赖策略） | VERIFY（Apple 是否支持待测） |
 | locale | LC_ALL=C 字节语义；UTF-8 locale 基础（REG_ICASE 折叠、setlocale 接线） | 部分 | runner 单测（C） | L-DONE(C)/VERIFY(UTF-8 全组) | VERIFY |
 | 环境 | GREP_OPTIONS 被 GNU 3.11 忽略（实测）；TERM=dumb 无色；POSIXLY_CORRECT 生效 | GNU 一致 | 差分环境隔离 | L-DONE | VERIFY |
-| 信号/管道 | SIGPIPE 默认处置（141） | **未对齐**（D11）：当前 rc2 | — | TODO（M2-T11） | VERIFY |
+| 信号/管道 | SIGPIPE 默认处置（141）；stdout 写失败 → 一次性写错误诊断 + rc2（`-s` 不抑制）；stderr 失败忽略 | **已对齐**（D11 已处置）：main.rs 恢复默认处置 + runner 写错误诊断/末尾刷新语义 | 差分（关闭管道、/dev/full ×2） | L-DONE | VERIFY |
 | 帮助/版本 | 如实报告已实现功能+本项目身份（有意不冒充 GNU 全文，D10） | 有意差异 | lib 单测 | DONE(有意) | VERIFY |
 
 ## 实测语义基线（GNU grep 3.11，2026-12-22 探测）

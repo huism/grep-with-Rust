@@ -14,7 +14,11 @@
 //!   未实现 → 明确报错（M3-T1）。
 //! - `-P` 未实现 → 明确报错，绝不静默降级（M4-T1）。
 //! - 二进制检测未实现（M3-T3）：NUL 按普通字节处理（现状被 CLI 测试固定）。
-//! - 写错误/EPIPE 统一 rc2；GNU 的 SIGPIPE 信号行为在 M2-T11 对齐。
+//!
+//! 写错误/SIGPIPE（M2-T11，GNU 3.11 实测）：
+//! - stdout 写失败（如 /dev/full）→ 一次性 `{prog}: write error: {strerror}` 诊断 + rc2；
+//! - stderr 写失败被忽略（实测 stderr→/dev/full 时 rc 不变）；
+//! - 关闭的管道（SIGPIPE）：main.rs 恢复默认处置 → 进程以信号 13 终止（shell 141）。
 
 use crate::args::{DirAction, Kind as ArgKind, ListMode, PatternSource, Settings};
 use crate::context::{Action as CtxAction, ContextEngine};
@@ -57,12 +61,9 @@ pub fn run(
 ) -> i32 {
     let mut out = std::io::BufWriter::new(stdout);
     let mut err = std::io::BufWriter::new(stderr);
-    let code = search(s, prog, stdin, &mut out, &mut err);
-    // 刷新失败（如管道已关闭）：rc2。GNU 的 SIGPIPE 行为对齐在 M2-T11。
-    if out.flush().is_err() || err.flush().is_err() {
-        return 2;
-    }
-    code
+    // 刷新与写错误处理全部在 search() 内（GNU 实测语义：stdout 失败 →
+    // "write error" 诊断 + rc2；stderr 失败忽略；SIGPIPE 由信号终止）。
+    search(s, prog, stdin, &mut out, &mut err)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -156,6 +157,11 @@ fn search(
     // 上下文模式的全局标志：此前任何输入发过上下文行（文件边界分隔，实测）
     let mut any_emitted = false;
     let mut write_failed = false;
+    let mut write_diag_done = false;
+    // 写失败处理宏 emit_try! 定义在 'records 循环体内（宏卫生：`break 'records`
+    // 要求标签在宏定义处可见）。语义（GNU 实测）：stdout 写错误 → 一次性
+    // `{prog}: write error: {strerror}` 诊断 + 停止全部处理 + rc2；SIGPIPE
+    // （关闭管道）已在 main.rs 恢复默认处置，进程直接以信号 13 终止，不经此路径。
     'inputs: for input in &inputs {
         let name = input_name(input, s);
         // 打开输入
@@ -205,8 +211,8 @@ fn search(
         let mut meta = RecordMeta::default();
         let mut scratch: Vec<u8> = Vec::new();
         let mut count: u64 = 0;
-        let mut ctx_engine = matches!(mode, Mode::Lines { context: true })
-            .then(|| ContextEngine::new(s.before, s.after, s.max_count));
+        // 上下文状态机始终构造（非上下文模式不使用；避免生产路径 expect）
+        let mut ctx_engine = ContextEngine::new(s.before, s.after, s.max_count);
         let prefix = Prefix {
             show_name,
             name: &name,
@@ -219,6 +225,18 @@ fn search(
             terminator: if s.null_data { b'\0' } else { b'\n' },
         };
         'records: loop {
+            macro_rules! emit_try {
+                ($e:expr) => {
+                    if let Err(werr) = $e {
+                        if !write_diag_done {
+                            write_diag_done = true;
+                            diag(err, prog, &format!("write error: {}", os_strerror(&werr)));
+                        }
+                        write_failed = true;
+                        break 'records;
+                    }
+                };
+            }
             match rr.read_record(&mut rec, &mut meta) {
                 Ok(true) => {
                     let (sel, spans) = evaluate(&matcher, &rec, &mut scratch, s);
@@ -239,11 +257,8 @@ fn search(
                             // 实测：首个选中行即决定该文件的列出结果；
                             // -l 发名并停读，-L 直接停读（零选中才发名）
                             if sel {
-                                if !without
-                                    && format::emit_list_name(out, &name, s.null_separator).is_err()
-                                {
-                                    write_failed = true;
-                                    break 'records;
+                                if !without {
+                                    emit_try!(format::emit_list_name(out, &name, s.null_separator));
                                 }
                                 break 'records;
                             }
@@ -257,16 +272,13 @@ fn search(
                         }
                         Mode::Lines { context } => {
                             if context {
-                                let eng = ctx_engine.as_mut().expect("context engine");
+                                let eng = &mut ctx_engine;
                                 let actions =
                                     eng.feed(meta.line_no, meta.offset, &rec, sel, any_emitted);
                                 for a in actions {
                                     match a {
                                         CtxAction::Separator => {
-                                            if format::emit_separator(out, &s.group_sep).is_err() {
-                                                write_failed = true;
-                                                break 'records;
-                                            }
+                                            emit_try!(format::emit_separator(out, &s.group_sep));
                                         }
                                         CtxAction::Match { line } => {
                                             // -o：仅发匹配区间（实测零宽不发）；
@@ -275,32 +287,24 @@ fn search(
                                                 for m in &spans {
                                                     // GNU 实测 T12：-b -o 报匹配的
                                                     // 绝对偏移（记录起始 + 区间起点）
-                                                    if format::emit_line(
+                                                    emit_try!(format::emit_line(
                                                         out,
                                                         &prefix,
                                                         line,
                                                         meta.offset + m.start as u64,
                                                         true,
                                                         &rec[m.start..m.end],
-                                                    )
-                                                    .is_err()
-                                                    {
-                                                        write_failed = true;
-                                                        break 'records;
-                                                    }
+                                                    ));
                                                 }
-                                            } else if format::emit_line(
-                                                out,
-                                                &prefix,
-                                                line,
-                                                meta.offset,
-                                                true,
-                                                &rec,
-                                            )
-                                            .is_err()
-                                            {
-                                                write_failed = true;
-                                                break 'records;
+                                            } else {
+                                                emit_try!(format::emit_line(
+                                                    out,
+                                                    &prefix,
+                                                    line,
+                                                    meta.offset,
+                                                    true,
+                                                    &rec,
+                                                ));
                                             }
                                             any_emitted = true;
                                             if s.line_buffered {
@@ -309,28 +313,22 @@ fn search(
                                         }
                                         CtxAction::Context { line } => {
                                             if !s.only_matching {
-                                                let emitted = if line == meta.line_no {
+                                                if line == meta.line_no {
                                                     // 尾随上下文：当前记录
-                                                    format::emit_line(
+                                                    emit_try!(format::emit_line(
                                                         out,
                                                         &prefix,
                                                         line,
                                                         meta.offset,
                                                         false,
                                                         &rec,
-                                                    )
+                                                    ));
                                                 } else if let Some(p) = eng.pending_record(line) {
                                                     // 前导上下文：窗口快照
-                                                    format::emit_line(
+                                                    emit_try!(format::emit_line(
                                                         out, &prefix, p.line, p.offset, false,
                                                         &p.bytes,
-                                                    )
-                                                } else {
-                                                    Ok(())
-                                                };
-                                                if emitted.is_err() {
-                                                    write_failed = true;
-                                                    break 'records;
+                                                    ));
                                                 }
                                                 any_emitted = true;
                                                 if s.line_buffered {
@@ -340,40 +338,31 @@ fn search(
                                         }
                                     }
                                 }
-                                if write_failed {
-                                    break 'records;
-                                }
                                 if eng.stopped() {
                                     break 'records;
                                 }
                             } else if sel {
                                 // 普通行模式
-                                let ok = if s.only_matching {
-                                    spans.iter().all(|m| {
-                                        format::emit_line(
+                                if s.only_matching {
+                                    for m in &spans {
+                                        emit_try!(format::emit_line(
                                             out,
                                             &prefix,
                                             meta.line_no,
                                             meta.offset + m.start as u64,
                                             true,
                                             &rec[m.start..m.end],
-                                        )
-                                        .is_ok()
-                                    })
+                                        ));
+                                    }
                                 } else {
-                                    format::emit_line(
+                                    emit_try!(format::emit_line(
                                         out,
                                         &prefix,
                                         meta.line_no,
                                         meta.offset,
                                         true,
                                         &rec,
-                                    )
-                                    .is_ok()
-                                };
-                                if !ok {
-                                    write_failed = true;
-                                    break 'records;
+                                    ));
                                 }
                                 if s.line_buffered {
                                     let _ = out.flush();
@@ -390,28 +379,32 @@ fn search(
                 }
                 Ok(false) => {
                     // EOF 尾巴（实测：-L 零选中发名；-c 发计数）
-                    let tail_ok = match mode {
-                        Mode::List { without: true } => {
-                            if count == 0 {
-                                format::emit_list_name(out, &name, s.null_separator).is_ok()
-                            } else {
-                                true
-                            }
+                    match mode {
+                        Mode::List { without: true } if count == 0 => {
+                            emit_try!(format::emit_list_name(out, &name, s.null_separator));
                         }
                         Mode::Count => {
-                            format::emit_count(out, show_name, &name, s.null_separator, count)
-                                .is_ok()
+                            emit_try!(format::emit_count(
+                                out,
+                                show_name,
+                                &name,
+                                s.null_separator,
+                                count
+                            ));
                         }
-                        _ => true,
-                    };
-                    if !tail_ok {
-                        write_failed = true;
+                        _ => {}
                     }
                     break 'records;
                 }
                 Err(e) => {
+                    // GNU 风格：strerror 文本（如 "Input/output error"）
                     if !s.suppress_messages {
-                        file_diag(err, prog, &name, &format!("read error: {e}"));
+                        file_diag(
+                            err,
+                            prog,
+                            &name,
+                            &format!("read error: {}", os_strerror(&e)),
+                        );
                     }
                     st.error = true;
                     break 'records;
@@ -423,9 +416,18 @@ fn search(
         }
     }
     if write_failed {
-        // M2-T11：GNU 的 SIGPIPE/写错误精确行为待对齐；当前统一 rc2。
+        // 诊断已在失败点发出；rc2（与 GNU 写错误退出码一致）
         return 2;
     }
+    // 末尾刷新（GNU 实测：stdout 失败 → 一次性 `{prog}: write error: {strerror}`
+    // + rc2；stderr 失败被忽略——实测 stderr→/dev/full 时 rc 不变）。
+    if let Err(e) = out.flush() {
+        if !write_diag_done {
+            diag(err, prog, &format!("write error: {}", os_strerror(&e)));
+        }
+        return 2;
+    }
+    let _ = err.flush();
     // 8. 状态聚合（实测：错误 → 2；选中 → 0；否则 1）
     if st.error {
         2
