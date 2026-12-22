@@ -563,10 +563,15 @@ fn parse_long(
             | "exclude-dir"
             | "group-separator"
     );
+    // getopt_long 语义：值可来自下一 argv（空格形式）——该参数被消费，
+    // 不再作为位置参数处理（N04 差分发现修复）；以 '-' 开头的值也按原样
+    // 消费（GNU 实测：`--label -n` → label="-n"，无 unrecognized 报错）。
+    let mut consumed = 1usize;
     let value: Option<Vec<u8>> = if let Some(v) = attached {
         Some(v.to_vec())
     } else if needs_value {
         if i + 1 < argv.len() {
+            consumed = 2;
             Some(argv[i + 1].as_bytes().to_vec())
         } else {
             return Err(ParseError::msg(
@@ -683,7 +688,7 @@ fn parse_long(
             ));
         }
     }
-    Ok(i + 1)
+    Ok(i + consumed)
 }
 
 /// `-m` 数值：strtoul 式。前导空白、可选符号、必需数字；尾部杂符 →
@@ -938,6 +943,34 @@ mod tests {
             p(&["-d", "skip", "x"]).unwrap().directories,
             DirAction::Skip
         );
+    }
+
+    #[test]
+    fn long_option_space_form_value() {
+        // GNU getopt_long：长选项值可来自下一 argv（空格形式）；值参数被
+        // 消费、不再作为位置参数处理（N04 差分发现修复）。
+        let s = p(&["--label", "L", "x"]).unwrap();
+        assert_eq!(s.label, Some(b"L".to_vec()));
+        // --label 不触发「位置参数全为文件」（GNU 实测 N04：MATCH 仍是模式）
+        assert_eq!(
+            s.pattern_sources,
+            vec![PatternSource::Inline(b"x".to_vec())]
+        );
+        assert!(s.files.is_empty());
+        let s = p(&["--max-count", "3", "x"]).unwrap();
+        assert_eq!(s.max_count, Some(3));
+        let s = p(&["--include", "*.c", "x"]).unwrap();
+        assert_eq!(s.includes, vec![b"*.c".to_vec()]);
+        let s = p(&["--directories", "skip", "x"]).unwrap();
+        assert_eq!(s.directories, DirAction::Skip);
+        let s = p(&["--context", "2", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (2, 2));
+        // 以 '-' 开头的值按原样消费（GNU 实测：--label -n → label="-n"）
+        let s = p(&["--label", "-n", "x"]).unwrap();
+        assert_eq!(s.label, Some(b"-n".to_vec()));
+        // 缺值仍报错
+        let e = p(&["--label"]).unwrap_err();
+        assert!(e.message.contains("requires an argument"));
     }
 
     #[test]

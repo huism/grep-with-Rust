@@ -1712,3 +1712,88 @@ fn traversal_merged_stream_order() {
     let ctx = format!("参照: {:?}\n本方: {:?}", theirs, ours);
     assert_eq!(our_n, their_n, "合并流顺序差异\n{ctx}");
 }
+
+/// 比较两次运行结果（程序名归一化 + stdout/stderr/退出状态逐字节）。
+fn assert_runs_same(
+    id: &str,
+    args: &[&[u8]],
+    stdin: &[u8],
+    ours: &RunResult,
+    theirs: &RunResult,
+    refg: &Path,
+) {
+    let our_out = normalize(&ours.stdout, Path::new(our_binary()));
+    let their_out = normalize(&theirs.stdout, refg);
+    let our_err = normalize(&ours.stderr, Path::new(our_binary()));
+    let their_err = normalize(&theirs.stderr, refg);
+    let ctx = format!("用例 {id}: args={args:?} stdin={stdin:?}\n参照: {theirs:?}\n本方: {ours:?}");
+    assert_eq!(our_out, their_out, "stdout 差异\n{ctx}");
+    assert_eq!(our_err, their_err, "stderr 差异\n{ctx}");
+    assert_eq!(ours.status, theirs.status, "退出状态差异\n{ctx}");
+}
+
+/// 字节名夹具变体（D13：非法 UTF-8 文件名/标签；files 名为原始字节）。
+fn diff_case_b(id: &str, args: &[&[u8]], stdin: &[u8], files: &[(&[u8], &[u8])]) {
+    let tmp = TempDir::new(id);
+    for (name, content) in files {
+        std::fs::write(tmp.0.join(OsStr::from_bytes(name)), content)
+            .unwrap_or_else(|e| panic!("fixture {name:?}: {e}"));
+    }
+    let arg_refs: Vec<&[u8]> = args.to_vec();
+    let ours = run_one(Path::new(our_binary()), &arg_refs, stdin, &tmp.0);
+    let refg = find_reference();
+    let theirs = run_one(&refg, &arg_refs, stdin, &tmp.0);
+    assert_runs_same(id, &arg_refs, stdin, &ours, &theirs, &refg);
+}
+
+#[test]
+fn non_utf8_diagnostic_names() {
+    // D13 处置验证：GNU 诊断输出文件名/标签**原始字节**（含非法 UTF-8）；
+    // 数据/前缀路径早已字节精确（format 层 write_all），本组固化诊断路径
+    // （缺失/目录/二进制消息/标签/遍历权限）与 -s 抑制行为。
+    let inv: &[u8] = b"inv\xff\xffalid";
+    // N01：缺失操作数 → 诊断名原始字节
+    diff_case_b("N01", &[s("MATCH"), inv], b"", &[]);
+    // N02：命中行前缀（数据路径回归）
+    diff_case_b("N02", &[s("MATCH"), inv], b"", &[(inv, b"MATCH\n")]);
+    // N04：stdin 二进制消息 + 非法 --label（消息名=标签原始字节）
+    diff_case_b("N04", &[s("--label"), inv, s("MATCH")], b"MATCH\0\n", &[]);
+    // N05：二进制文件（非法名）缺省消息名原始字节
+    diff_case_b(
+        "N05",
+        &[s("MATCH"), b"inv\xc3.bin"],
+        b"",
+        &[(b"inv\xc3.bin", b"MATCH\0x\n")],
+    );
+    // N08：-s 抑制诊断（rc 状态贡献与参照一致——T17 同型）
+    diff_case_b("N08", &[s("-s"), s("MATCH"), inv], b"", &[]);
+    // N06：目录操作数（非法名，缺省 Read）→ "Is a directory" 诊断原始字节
+    {
+        let tmp = TempDir::new("N06");
+        std::fs::create_dir(tmp.0.join(OsStr::from_bytes(inv))).unwrap();
+        let args: Vec<&[u8]> = vec![s("MATCH"), inv];
+        let ours = run_one(Path::new(our_binary()), &args, b"", &tmp.0);
+        let refg = find_reference();
+        let theirs = run_one(&refg, &args, b"", &tmp.0);
+        assert_runs_same("N06", &args, b"", &ours, &theirs, &refg);
+    }
+    // N07：-r 遍历非法名树——前缀行 + chmod 000 子目录诊断均原始字节
+    {
+        let tmp = TempDir::new("N07");
+        let root = tmp.0.join(OsStr::from_bytes(b"inv\xffdir"));
+        std::fs::create_dir(&root).unwrap();
+        let f = root.join(OsStr::from_bytes(b"f\xc3.txt"));
+        std::fs::write(&f, b"MATCH\n").unwrap();
+        let np = root.join(OsStr::from_bytes(b"np\xff"));
+        std::fs::create_dir(&np).unwrap();
+        std::fs::write(np.join(OsStr::from_bytes(b"inner.txt")), b"MATCHi\n").unwrap();
+        std::fs::set_permissions(&np, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        let args: Vec<&[u8]> = vec![s("-r"), s("MATCH"), b"inv\xffdir"];
+        let ours = run_one(Path::new(our_binary()), &args, b"", &tmp.0);
+        let refg = find_reference();
+        let theirs = run_one(&refg, &args, b"", &tmp.0);
+        // 恢复权限供 TempDir 清理（比较后再恢复不影响结果）
+        std::fs::set_permissions(&np, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_runs_same("N07", &args, b"", &ours, &theirs, &refg);
+    }
+}

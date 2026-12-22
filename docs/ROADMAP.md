@@ -54,7 +54,7 @@ DONE 仅在该任务目标平台证据齐备时授予。
 | M3-T2 | 符号链接（显式 vs 遍历、`-r`/`-R` 差异）、环、断链、FIFO、设备、权限（非特权身份验证） | 高 | M3-T1 | 隔离临时目录用例 | 差分 traversal_symlinks_and_loops / dir_actions / special_entries 组 | L-DONE（非特权 uid 1000 实测：`-r` lstat 跳过、`-R` stat 跟随+粘滞、环 warning、断链/ELOOP 诊断、fifo/socket `-D` 动作、chmod 000 诊断；边界登记：树内字符设备条目需 root mknod） |
 | M3-T3 | 二进制检测（启发式范围实测、消息流 stderr、`-a -I --binary-files=` 三态、与 `-c/-l/-q/-v/-o/-n` 交互）+ 模式 LF 拆分（同批发现并处置） | 高 | M1-T2 | 差分（D12 处置） | 差分 B/W/R/S 组 + cli | L-DONE（窗口=98304 实测；消息条件=事件行；`-c` 段计数含 `-m` 达限发尾；`-I` 分模式 EOF 覆盖；边界登记：`-w/-x` 段级、管道窗口时序、GNU 版本差异） |
 | M3-T4 | `-z/--null/-Z` 平台差异（Apple `-Z`=gzip 输入语义实测） | 中 | M2-T9 | 分别断言 | 差分（M VERIFY） | TODO |
-| M3-T5 | 非 UTF-8 路径与数据字节精确化（D13 诊断名）、非法 UTF-8 夹具 | 中 | M1-T2 | 字节夹具 | cli/差分（待补） | TODO |
+| M3-T5 | 非 UTF-8 路径与数据字节精确化（D13 诊断名）、非法 UTF-8 夹具 | 中 | M1-T2 | 字节夹具 | 差分 non_utf8_diagnostic_names（N01–N08） | L-DONE（诊断名/标签原始字节；同批修复长选项空格形式值消费 bug——N04 暴露；边界登记：非 UTF-8 argv[0] 前缀 lossy） |
 | M3-T6 | Apple 平台选项探测（`-O -p -S` 等） | 低 | - | macOS 探测记录 | - | TODO (VERIFY) |
 | M3-T7 | 压缩输入：GNU 无解压则复现拒绝行为；Apple `-Z` gzip 语义 | 低 | M3-T4 | 平台分别断言 | 差分（M VERIFY） | TODO |
 

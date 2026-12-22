@@ -750,28 +750,34 @@ pub(crate) fn file_diag(
     name: &[u8],
     msg: &str,
 ) {
-    // GNU 输出原始字节名；非 UTF-8 名的字节精确输出在 M3-T5 处理（当前 lossy）。
+    // GNU 输出原始字节名（D13 处置，M3-T5）：name 可为非法 UTF-8，直接
+    // write_all 字节；msg 来自 strerror（C locale ASCII）或字面量。
     let _ = out.flush();
-    let _ = writeln!(err, "{prog}: {}: {msg}", String::from_utf8_lossy(name));
+    let _ = err.write_all(prog.as_bytes());
+    let _ = err.write_all(b": ");
+    let _ = err.write_all(name);
+    let _ = err.write_all(b": ");
+    let _ = err.write_all(msg.as_bytes());
+    let _ = err.write_all(b"\n");
     let _ = err.flush();
 }
 
 /// 二进制消息（GNU 实测）：`{prog}: {name}: binary file matches` → stderr。
 /// `-s` 不抑制（P39/F-s 实测）；name 用 input_name（stdin 为 --label 或
 /// "(standard input)"；文件为真实路径——--label 不影响文件消息，P43/F-label
-/// 实测）。非 UTF-8 名 lossy（D13 同登记，M3-T5 字节精确化）。
+/// 实测）。名字原始字节输出（D13 处置，M3-T5；N04/N05 差分验证）。
 fn bin_diag(
     out: &mut (impl Write + ?Sized),
     err: &mut (impl Write + ?Sized),
     prog: &str,
     name: &[u8],
 ) {
+    // 同 file_diag：名字原始字节（D13 处置，M3-T5）。
     let _ = out.flush();
-    let _ = writeln!(
-        err,
-        "{prog}: {}: binary file matches",
-        String::from_utf8_lossy(name)
-    );
+    let _ = err.write_all(prog.as_bytes());
+    let _ = err.write_all(b": ");
+    let _ = err.write_all(name);
+    let _ = err.write_all(b": binary file matches\n");
     let _ = err.flush();
 }
 

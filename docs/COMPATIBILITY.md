@@ -31,7 +31,7 @@
 | D10 | Linux | 帮助/版本文本：按提示词要求本项目标明自身身份、不冒充 GNU 全文；`--color=bogus` 怪癖（打印帮助+rc0）已结构复现但文本不同 | 登记为有意差异；M5-T2 文档阶段复核结构一致性 | M5-T2 |
 | D11 | Linux | 写错误/管道关闭：GNU 默认 SIGPIPE 处置（实测 `grep \| head` → 141）；Rust 运行时忽略 SIGPIPE | **已处置**：main.rs 恢复 SIGPIPE 默认处置（shell 两侧实测 PIPESTATUS=141）；stdout 写失败 → 一次性 `{prog}: write error: {strerror}` + rc2（`-s` 不抑制、`-q` 无输出仍 rc0，均实测）；stderr 写失败被忽略（rc 不变，实测）；差分 closed_pipe_sigpipe_matches / write_error_devfull_matches / stderr_write_error_does_not_change_rc | 已处置（M2-T11） |
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | **已处置**：实测模型落地（R1 窗口 98304 + R2 行级粘滞 + 段级计数 + `-I` 分模式覆盖 + 消息流），详见「二进制检测实测语义基线」；边界登记：`-w/-x` 段级、管道窗口时序（GNU 同）、GNU 版本差异 | 已处置（M3-T3） |
-| D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方当前 lossy 转换 | M3-T5 字节精确化 | M3-T5 |
+| D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方曾 lossy 转换 | **已处置**：file_diag/bin_diag 改原始字节 write_all（名字/标签全链路字节精确；数据/前缀路径早已字节精确）；差分 non_utf8_diagnostic_names（N01–N08）验证。**同批发现修复**：长选项空格形式值参数被误作位置参数（parse_long 索引推进；N04 暴露）。边界登记：非 UTF-8 argv[0] 前缀仍 lossy（极罕见，未修） | 已处置（M3-T5） |
 | D14 | Linux | `2>&1` 合并捕获时 stdout/stderr 顺序：GNU 保持处理顺序（stderr 无缓冲、诊断前刷新 stdout）；本方 BufWriter 延迟刷新（合并序=全部 stdout 后全部 stderr） | **已处置**：每条诊断写前刷新 stdout、写后立即刷新 stderr（diag/file_diag/bin_diag 统一）；差分 traversal_merged_stream_order 合并字节一致 | 已处置（M3-T1/T2 同批） |
 
 ## 行为矩阵
@@ -59,7 +59,7 @@
 | 匹配 | `-i`：正则路径 REG_ICASE（glibc UTF-8 折叠已探测一致）；固定串路径 ASCII 折叠（非 Unicode 折叠 D-待 M4-T2） | 部分一致 | M08,runner 单测 | L-DONE(ASCII)/VERIFY(UTF-8 -F) | VERIFY |
 | 输入 | stdin、显式 `-`、重复 `-`（第二次 EOF）、单/多文件、空文件、末行无换行（补 `\n`）、CRLF（CR 属记录） | GNU 一致 | T16,I01–I05 | L-DONE | VERIFY |
 | 输入 | `-z` NUL 分隔；输出终止符=记录分隔符（未尾记录也补）；`-z -n` 行号=记录号 | GNU 一致 | T14,I10,I11 | L-DONE | VERIFY |
-| 输入 | 非法 UTF-8/非 UTF-8 路径：参数与数据按字节（OsStr 全链路）；诊断名 lossy（D13） | 部分 | I14 | L-DONE(数据)/TODO(诊断字节) | VERIFY |
+| 输入 | 非法 UTF-8/非 UTF-8 路径：参数与数据按字节（OsStr 全链路）；诊断名原始字节（D13 已处置；argv[0] 前缀 lossy 登记） | GNU 一致 | I14,差分 N 组 | L-DONE | VERIFY |
 | 输出 | `-n` 行号、`-b` 偏移（0 基、每输入重置、`-o` 时=记录起始+区间起点）、前缀顺序 name:line:offset | GNU 一致 | T12,P01,P15,P16 | L-DONE | VERIFY |
 | 输出 | 分隔符按行类型：匹配行 `:`、上下文行 `-`；`-Z` 仅替换文件名分隔符为 NUL；`-T` 前缀后加 `\t` | GNU 一致 | P08–P10,C20,format 单测 | L-DONE | VERIFY |
 | 输出 | `-o`：非重叠、零宽不打印但算命中、`-x -o` 发覆盖区间、多模式同起始最长 | GNU 一致 | T10,T11,M02,M09,M14,W03 | L-DONE | VERIFY |
@@ -100,6 +100,14 @@
 15. **模式 LF 拆分**：位置模式与 `-e` 模式按 `\n` 字节拆分为多模式，尾随 `\n`
     产生空模式（与 `-f` 文件语义不对称）；对 BRE/ERE/`-F` 与行/计数/`-o`
     模式均生效（t1/t5/F6*/S01–S09 实测）。
+16. **长选项空格形式**：`--opt VALUE` 的值取下一 argv——被消费、不再作为
+    位置参数处理；以 '-' 开头的值也按原样消费（GNU 实测 `--label -n` →
+    label="-n"、`--label --zzz` → label="--zzz" 无 unrecognized 报错）。
+    可选值选项（`--color`）仅 `=` 形式附带值。`--label` 不触发「位置参数
+    全为文件」（N04 实测：`--label L MATCH` 中 MATCH 仍是模式）。
+17. **诊断名字节精确**：GNU 诊断输出文件名/标签原始字节（含非法 UTF-8）；
+    数据/前缀路径同样字节精确（N01–N08 实测对照）。非 UTF-8 argv[0]
+    前缀登记 lossy（极罕见）。
 
 ## 二进制检测实测语义基线（GNU grep 3.11，2026-12-22 探测批次 P/Z/X/B/W/R/S 约 90 点）
 
