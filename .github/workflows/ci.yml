@@ -1,0 +1,124 @@
+# grep-rs CI（M5-T1）。
+#
+# - 矩阵：Linux x86_64/arm64 + macOS arm64/intel（原生 runner，非容器）。
+# - 差分测试仅在 Linux job 显式运行：参照 GNU grep 3.11（ubuntu-24.04 系
+#   /usr/bin/grep；harness 与 fixture 脚本均自校验 --version 含 "GNU grep"，
+#   找不到参照必须失败——CLAUDE.md 约定）。macOS job 只跑构建/单测/CLI：
+#   macOS 基线为 Apple grep（待实测，M3-T4/T6/T7），且本实现错误文案与
+#   行为对齐 glibc（COMPATIBILITY D9/D15），与 macOS libc 不同源。
+# - 安全：action 全部按完整 commit SHA 固定（dependabot github-actions
+#   生态跟踪更新）；顶层 permissions 仅 contents: read；actionlint 官方
+#   release 按 sha256 校验后安装。
+# - 验证状态（2026-12-23 本地复核）：fmt/clippy/build/test 209 例、MSRV
+#   1.85.0 全套件、差分 4 种子×400 例、verify_fixtures 18/18、actionlint
+#   1.7.12 本仓库工作树 lint。**CI 首跑待实测**（本机无推送授权；首次
+#   推送后把实际运行结果记录进 PROGRESS，含 macOS 单测/CLI 是否通过）。
+name: CI
+
+on:
+  push:
+    branches: [main, cc]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: toolchain info
+        run: |
+          rustc --version
+          cargo --version
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: build (release)
+        run: cargo build --locked --release
+      - name: unit + CLI tests (no differential; macOS baseline pending)
+        run: |
+          cargo test --locked --lib
+          cargo test --locked --test cli
+
+  differential:
+    name: differential (GNU reference, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: reference identity (GNU grep required)
+        run: |
+          set -euo pipefail
+          /usr/bin/grep --version
+          case "$(/usr/bin/grep --version | head -1)" in
+            *"GNU grep"*) ;;
+            *) echo "reference is not GNU grep" >&2; exit 1 ;;
+          esac
+      - name: differential suite (default seed, 150 fuzz cases)
+        env:
+          GREP_RS_REF_GREP: /usr/bin/grep
+        run: cargo test --locked --test differential
+      - name: differential suite (extra seed 0xdeadbeef, 400 cases)
+        env:
+          GREP_RS_REF_GREP: /usr/bin/grep
+          GREP_RS_FUZZ_SEED: deadbeef
+          GREP_RS_FUZZ_CASES: "400"
+        run: cargo test --locked --test differential fuzz_differential
+      - name: build (release, for fixture re-check)
+        run: cargo build --locked --release
+      - name: fixtures re-check on reference
+        run: python3 tools/verify_fixtures.py
+      - name: fixtures re-check on our binary
+        run: python3 tools/verify_fixtures.py --bin target/release/grep-rs
+
+  msrv:
+    name: MSRV (1.85.0)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install MSRV toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      - name: build (all targets)
+        run: cargo +1.85.0 build --locked --workspace --all-targets
+      - name: full test suite (reference present)
+        env:
+          GREP_RS_REF_GREP: /usr/bin/grep
+        run: cargo +1.85.0 test --locked --workspace
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install actionlint (release sha256 verified)
+        env:
+          AL_VERSION: "1.7.12"
+          AL_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${AL_VERSION}/actionlint_${AL_VERSION}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$AL_SHA256" "$RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" --version
+      - name: lint workflows
+        run: "$RUNNER_TEMP/actionlint"

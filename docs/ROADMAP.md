@@ -72,7 +72,7 @@ DONE 仅在该任务目标平台证据齐备时授予。
 
 | ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| M5-T1 | CI 矩阵（Linux x86_64/arm64 + macOS arm64/intel）、actionlint、dependabot、SHA 固定、permissions 最小化、差分任务显式运行 | 高 | M1 | PR 至少两组原生运行 | .github/workflows | TODO |
+| M5-T1 | CI 矩阵（Linux x86_64/arm64 + macOS arm64/intel）、actionlint、dependabot、SHA 固定、permissions 最小化、差分任务显式运行 | 高 | M1 | PR 至少两组原生运行 | .github/workflows | 落地（待实测首跑）：ci.yml 4 job——test（矩阵 ×4 原生 OS：ubuntu-24.04/ubuntu-24.04-arm/macos-15/macos-15-intel；fmt+clippy+release+lib/cli；macOS 不跑差分=Apple grep 基线待实测且本方对齐 glibc 文案源 D9/D15）、differential（显式：参照身份校验步骤 + GREP_RS_REF_GREP + 默认种子 150 + 额外种子 deadbeef 400 + fixtures 参照/本方 --bin 双复核）、msrv（1.85.0 全套件——本地 rustup 用户级工具链已核通过）、actionlint（release 1.7.12 sha256 校验安装；本地 lint 0 发现）；dependabot.yml（cargo + github-actions weekly）；actions/checkout SHA 固定（v7.0.1=3d3c42e…）、顶层 permissions contents: read、concurrency 分组；本地复核 2026-12-23 全过（MSRV 全套件 209/actionlint/YAML/runner 标签核实）。**待实测**：推送后 CI 首跑（PR ≥2 组原生运行验收、macOS 单测/CLI、shellcheck 段——runner 有 shellcheck 本机无） |
 | M5-T2 | 文档：README、man/grep-rs.1、CONTRIBUTING、SECURITY、CHANGELOG、LICENSE 待定项、帮助文本复核（D10） | 中 | M2 | 示例入冒烟测试 | - | TODO |
 | M5-T3 | 供应链：cargo audit、cargo deny、依赖审核（当前：libc、cc） | 中 | M0-T2 | 无未处置高风险 | CI | TODO |
 | M5-T4 | 性能与资源：大文件/超长记录/多模式/密集命中/上下文内存有界；release 对比 GNU | 低 | M2 | 报告平台/规模/波动 | tools/ bench（待建） | TODO |

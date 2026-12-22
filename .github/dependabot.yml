@@ -1,0 +1,12 @@
+# dependabot（M5-T1）：跟踪 SHA 固定的 action 与 Cargo.lock 依赖更新。
+# 安全边界：更新仅产生 PR，不自动合并；合并前人工复核（本地测试 + 差分）。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
