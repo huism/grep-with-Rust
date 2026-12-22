@@ -88,18 +88,22 @@ fn search(
     if s.max_count == Some(0) {
         return 1;
     }
-    // 1. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）
+    // 1. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）；origin =
+    //    （-f 来源文件字节，1 基行号）——GNU stage-1 错误前缀
+    //    `{prog}: {文件}:{行号}: {msg}`（pattern_file_name 实测；内联模式
+    //    无前缀；-P 错误无 prefix——实测）。
     let patterns = match resolve_patterns(s, prog, out, &mut stdin, err) {
         Ok(p) => p,
         Err(code) => return code,
     };
     // GNU 实测（src/grep.c update_patterns）：合并模式串按字节去重（保留
-    // 首现）——影响警告次数（-e '{2}' -e '{2}' 仅一条）与 -P 单模式计数
-    // （-P -e x -e x → rc0）。
-    let patterns: Vec<Vec<u8>> = {
-        let mut deduped: Vec<Vec<u8>> = Vec::with_capacity(patterns.len());
+    // 首现**及其 origin**）——影响警告次数（-e '{2}' -e '{2}' 仅一条）、
+    // -P 单模式计数（-P -e x -e x → rc0）与错误前缀行号（-e 'a(' -f fbad2
+    // → 内联首现裸消息、文件次行保留原行号 fbad2:2，实测）。
+    let patterns: Vec<Resolved> = {
+        let mut deduped: Vec<Resolved> = Vec::with_capacity(patterns.len());
         for p in &patterns {
-            if !deduped.iter().any(|q| q == p) {
+            if !deduped.iter().any(|q| q.pat == p.pat) {
                 deduped.push(p.clone());
             }
         }
@@ -132,10 +136,15 @@ fn search(
         }
     }
     // 3. 编译（ERE 前导操作符/花括号归一化：GNU 两阶段管线处置，差异
-    //    D4/D7；PCRE 错误文案 = pcre2 原文，GNU 同库同文）。GNU 时序：
-    //    stage-1 校验错误先于一切 stage-2 警告（编译错误 → 警告丢弃）；
-    //    stage-1 通过 → 警告按模式序发射（-s/-q 不抑制），前导区间溢出
-    //    在警告后报原文 "regular expression too big" 并终止（小写、无包装）。
+    //    D4/D7；BRE 段首 `\{` 字面量化 + 连续重复分组：GNU 清除
+    //    RE_CONTEXT_INVALID_DUP 而 glibc 保留 → BADRPT 分叉消除，差异
+    //    D9 批 F1/F2；PCRE 错误文案 = pcre2 原文，GNU 同库同文）。GNU
+    //    时序（实测 + dfasearch.c GEAcompile 核对）：stage-1 按模式序发出
+    //    **全部**错误后 exit(2)（裸 `{prog}: {msg}`；-f 来源加
+    //    `{文件}:{行号}: ` 前缀；-P 无前缀）——错误在时 stage-2 警告全部
+    //    不发；stage-1 通过 → 警告按模式序发射（-s/-q 不抑制），前导区间
+    //    溢出在警告后报原文 "regular expression too big" 并终止（小写、
+    //    无包装）。
     let kind = match s.kind {
         ArgKind::Bre => Kind::Bre,
         ArgKind::Ere => Kind::Ere,
@@ -143,17 +152,36 @@ fn search(
         ArgKind::Pcre => Kind::Pcre,
     };
     let scans: Vec<engine::NormScan> = match kind {
-        Kind::Ere => patterns.iter().map(|p| engine::normalize_ere(p)).collect(),
+        Kind::Ere => patterns
+            .iter()
+            .map(|r| engine::normalize_ere(&r.pat))
+            .collect(),
+        Kind::Bre => patterns
+            .iter()
+            .map(|r| engine::normalize_bre(&r.pat))
+            .collect(),
         _ => patterns
             .iter()
-            .map(|p| engine::NormScan::plain(p))
+            .map(|r| engine::NormScan::plain(&r.pat))
             .collect(),
     };
     let normalized: Vec<Vec<u8>> = scans.iter().map(|sc| sc.bytes.clone()).collect();
-    let matcher = match engine::compile(kind, &normalized, s.ignore_case, s.line_regexp) {
+    let matcher = match engine::compile_collected(kind, &normalized, s.ignore_case, s.line_regexp) {
         Ok(m) => m,
-        Err(e) => {
-            diag(out, err, prog, &e.to_string());
+        Err(errs) => {
+            let prefixed = matches!(kind, Kind::Bre | Kind::Ere);
+            for (k, e) in &errs {
+                let prefix = if prefixed {
+                    patterns[*k]
+                        .origin
+                        .as_ref()
+                        .map(|(file, line)| format!("{}:{line}: ", String::from_utf8_lossy(file)))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                diag(out, err, prog, &format!("{prefix}{e}"));
+            }
             return 2;
         }
     };
@@ -678,6 +706,15 @@ fn search(
     }
 }
 
+/// 已解析模式：字节 + `-f` 来源（文件字节、1 基行号）——GNU stage-1 错误
+/// 前缀 `{文件}:{行号}: `（pattern_file_name 实测：行号 = 文件内 1 基行，
+/// 含空行；`-f -` → `-`；内联/位置模式 → None → 无前缀）。
+#[derive(Clone)]
+struct Resolved {
+    pat: Vec<u8>,
+    origin: Option<(Vec<u8>, usize)>,
+}
+
 /// 模式解析：-e/-f 按序累积；-f 文件按 \n 切分（实测：尾随换行不产生额外
 /// 空模式；无尾随换行的最后一段也是模式；空文件 → 零模式）。
 fn resolve_patterns(
@@ -686,12 +723,16 @@ fn resolve_patterns(
     out: &mut impl Write,
     stdin: &mut impl Read,
     err: &mut impl Write,
-) -> Result<Vec<Vec<u8>>, i32> {
-    let mut pats: Vec<Vec<u8>> = Vec::new();
+) -> Result<Vec<Resolved>, i32> {
+    let mut pats: Vec<Resolved> = Vec::new();
     for src in &s.pattern_sources {
         match src {
             // GNU 实测（t1/t5/F6*）：位置模式与 -e 模式按 \n 字节拆分为多模式
-            PatternSource::Inline(v) => pats.extend(split_inline_pattern(v)),
+            PatternSource::Inline(v) => pats.extend(
+                split_inline_pattern(v)
+                    .into_iter()
+                    .map(|pat| Resolved { pat, origin: None }),
+            ),
             PatternSource::File(path) => {
                 let data: Vec<u8> = if path.as_bytes() == b"-" {
                     let mut buf = Vec::new();
@@ -711,7 +752,16 @@ fn resolve_patterns(
                         }
                     }
                 };
-                pats.extend(split_patterns(&data));
+                let file = path.as_bytes().to_vec();
+                pats.extend(
+                    split_patterns(&data)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, pat)| Resolved {
+                            pat,
+                            origin: Some((file.clone(), idx + 1)),
+                        }),
+                );
             }
         }
     }

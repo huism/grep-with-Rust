@@ -2214,3 +2214,172 @@ fn pcre_utf8_locale_cases() {
     // U09：C locale 对照（字节模式：'.' 匹配单字节 c3）
     diff_case_locale("U09", "C", &[s("-P"), s(".")], b"\xc3\xa9\n");
 }
+
+// ---------------------------------------------------------------------------
+// M4-T5/D9 批：stage-1 错误文案对齐 + BRE 归一化语义。GNU 实测
+// probe10–13 + lib/regcomp.c 文案表逐码核对（glibc regerror 与 GNU
+// bundled 表 0–16 字节一致）：
+// - 裸 `{prog}: {msg}`（包装移除）；
+// - 全部错误按模式序发射后 exit(2)（stage-1 错误 → stage-2 警告/too-big
+//   全不发；-s/-q 不抑制）；
+// - -f 来源 `{文件}:{行号}: ` 前缀（行号 = 文件内 1 基；`-f -` → `-`；
+//   去重保留首现及其 origin——内联首现时文件行保留原行号，实测）；
+// - -P 错误无前缀（pcre2 原文，实测）；
+// - BRE F1 段首 `\{` → 字面量 `{`；F2 连续重复 → `\(`…`\)` 包裹（GNU 清除
+//   RE_CONTEXT_INVALID_DUP、glibc 保留 → BADRPT 分叉消除）；F3 深度 0
+//   `\)` → "Unmatched ) or \)"（glibc EPAREN 文案修正）。
+
+#[test]
+fn regex_error_message_cases() {
+    let zzz: &[u8] = b"zzz\n";
+    let fa: &[u8] = b"a\n";
+    let fa6: &[u8] = b"aaaaaa\n";
+    let fbrace: &[u8] = b"{2}\n";
+    let fhat: &[u8] = b"^x\n";
+    let fab: &[u8] = b"ab\n";
+    let fbad3: &[u8] = b"a(\nb(\nc(\n";
+    let fbad2: &[u8] = b"x\na(\n";
+    let fbadg: &[u8] = b"a\\\nb\\\n";
+
+    // ERE 文案矩阵（裸消息；glibc 逐码与 GNU bundled 表一致）
+    diff_case("RX01", &[b"-E", b"[", b"f"], b"", &[("f", zzz)]); // BADPAT
+    diff_case("RX02", &[b"-E", b"[a", b"f"], b"", &[("f", zzz)]); // EBRACK
+    diff_case("RX03", &[b"-E", b"[z-a]", b"f"], b"", &[("f", zzz)]); // EBRANGE
+    diff_case("RX04", &[b"-E", b"[[:foo:]]", b"f"], b"", &[("f", zzz)]); // 类名
+    diff_case("RX05", &[b"-E", b"(", b"f"], b"", &[("f", zzz)]); // EPAREN
+    diff_case("RX06", &[b"-E", b"a(", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX07", &[b"-E", b"\\", b"f"], b"", &[("f", zzz)]); // EESCAPE
+    diff_case("RX08", &[b"-E", b"a\\", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX09", &[b"-E", b"\\1", b"f"], b"", &[("f", zzz)]); // BADREF
+    diff_case("RX10", &[b"-E", b"a{}", b"f"], b"", &[("f", zzz)]); // 区间内容
+    diff_case("RX11", &[b"-E", b"a{2,1}", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX12", &[b"-E", b"a{32768}", b"f"], b"", &[("f", zzz)]); // ESIZE
+    diff_case("RX13", &[b"-E", b"a{2,3,4}", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX14", &[b"-E", b"a{2,32768}", b"f"], b"", &[("f", zzz)]);
+
+    // BRE 文案矩阵（含 F3 修正族）
+    diff_case("RX15", &[b"-G", b"a\\", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX16", &[b"-G", b"\\)", b"f"], b"", &[("f", zzz)]); // F3 → ERPAREN
+    diff_case("RX17", &[b"-G", b"a\\)", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX18", &[b"-G", b"\\(a", b"f"], b"", &[("f", zzz)]); // EPAREN 保持
+    diff_case("RX19", &[b"-G", b"a\\)\\(", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX20", &[b"-G", b"[a", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX21", &[b"-G", b"a\\{2,1\\}", b"f"], b"", &[("f", zzz)]); // BADBR
+    diff_case("RX22", &[b"-G", b"a\\{2x\\}", b"f"], b"", &[("f", zzz)]);
+    diff_case("RX23", &[b"-G", b"\\(a\\)\\(", b"f"], b"", &[("f", zzz)]); // 未闭合组
+
+    // F1 段首 `\{` 字面量化（GNU fallthrough 字面、无警告）
+    diff_case(
+        "RX24",
+        &[b"-G", b"\\{2\\}", b"fbrace"],
+        b"",
+        &[("fbrace", fbrace)],
+    ); // rc0 字面 {2}
+    diff_case("RX25", &[b"-G", b"\\{2,1\\}", b"f"], b"", &[("f", zzz)]); // 字面 → rc1
+    diff_case("RX26", &[b"-G", b"\\{2", b"f"], b"", &[("f", zzz)]);
+    diff_case(
+        "RX27",
+        &[b"-G", b"^^\\{2\\}", b"fhat"],
+        b"",
+        &[("fhat", fhat)],
+    ); // 第二个 ^ 字面量
+
+    // F2 连续重复包裹（GNU 嵌套语义保持）
+    diff_case("RX28", &[b"-G", b"a**", b"fa"], b"", &[("fa", fa)]); // ≡ a* → rc0
+    diff_case(
+        "RX29",
+        &[b"-G", b"a\\{2\\}\\{3\\}", b"fa6"],
+        b"",
+        &[("fa6", fa6)],
+    ); // ≡ a{6}
+    diff_case("RX30", &[b"-G", b"a\\{2\\}*", b"fa6"], b"", &[("fa6", fa6)]); // (a{2})*
+    diff_case("RX31", &[b"-G", b"a\\?\\{2\\}", b"fa"], b"", &[("fa", fa)]); // (a?){2}
+    diff_case("RX32", &[b"-G", b"a\\+*", b"fa"], b"", &[("fa", fa)]); // (a+)*
+    diff_case(
+        "RX33",
+        &[b"-G", b"\\(ab\\)**", b"fab"],
+        b"",
+        &[("fab", fab)],
+    );
+    diff_case("RX34", &[b"-G", b"[ab]**", b"fab"], b"", &[("fab", fab)]);
+
+    // 全部错误按序发射 + 警告/too-big 抑制 + -s/-q 不抑制
+    diff_case(
+        "RX40",
+        &[b"-E", b"-e", b"a(", b"-e", b"b[", b"-e", b"c\\", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+    diff_case(
+        "RX41",
+        &[b"-E", b"-e", b"{2}", b"-e", b"a(", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+    diff_case(
+        "RX42",
+        &[b"-E", b"-e", b"a(", b"-e", b"{2}", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+    diff_case(
+        "RX43",
+        &[b"-E", b"-e", b"{32768}", b"-e", b"a(", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+    diff_case(
+        "RX44",
+        &[b"-E", b"-s", b"-e", b"a(", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+    diff_case(
+        "RX45",
+        &[b"-E", b"-q", b"-e", b"a(", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+
+    // -f 前缀（行号 = 文件内 1 基；去重保留首现及其 origin）
+    diff_case(
+        "RX50",
+        &[b"-E", b"-f", b"fbad3", b"f"],
+        b"",
+        &[("f", zzz), ("fbad3", fbad3)],
+    );
+    diff_case("RX51", &[b"-E", b"-f", b"-", b"f"], b"a(\n", &[("f", zzz)]); // `-:1:`
+    diff_case(
+        "RX52",
+        &[b"-E", b"-f", b"fbad2", b"f"],
+        b"",
+        &[("f", zzz), ("fbad2", fbad2)],
+    ); // 仅 :2:
+    diff_case(
+        "RX53",
+        &[b"-E", b"-e", b"a(", b"-f", b"fbad3", b"f"],
+        b"",
+        &[("f", zzz), ("fbad3", fbad3)],
+    ); // 裸 + :2: + :3:（内联首现去重）
+    diff_case(
+        "RX54",
+        &[b"-E", b"-f", b"fbad3", b"-e", b"a(", b"f"],
+        b"",
+        &[("f", zzz), ("fbad3", fbad3)],
+    ); // :1: :2: :3:（内联去重）
+    diff_case(
+        "RX55",
+        &[b"-G", b"-f", b"fbadg", b"f"],
+        b"",
+        &[("f", zzz), ("fbadg", fbadg)],
+    ); // BRE EESCAPE 前缀
+
+    // -P 错误无前缀（pcre2 原文——实测）
+    diff_case(
+        "RX60",
+        &[b"-P", b"-f", b"fpcre", b"f"],
+        b"",
+        &[("f", zzz), ("fpcre", b"x(\n")],
+    );
+    diff_case("RX61", &[b"-P", b"-e", b"x(", b"f"], b"", &[("f", zzz)]);
+}

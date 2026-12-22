@@ -27,7 +27,7 @@
 | D6 | Linux | 模式内嵌 NUL：GNU 支持（`-f` 文件按字节切分）；glibc regcomp 无法表达 | `-F` 路径原生支持 NUL；BRE/ERE 路径明确报错（不静默截断） | 已处置（报错路径），GNU 对齐待 M4 |
 | D7 | Linux | ERE 前导 `*`：GNU 每星警告 `warning: * at start of expression` 后忽略该星；glibc 报 REG_EBADC | **已处置**（M4-T3 扩展）：`engine::normalize_ere` 全量接管（取代 `normalize_ere_leading_stars`）——前导操作符链逐星警告 + 剥离；**锚后段族**（`x$*y`、`^*x` 等，ERE 锚恒锚 + stage-1 段首剥离）：链含 `*`/`?` → ε 移除锚字节、全 `+` → 保留锚、`{n≥1}` → 剥括号保留锚、`{0}` 族 → 移除锚、溢出 → 小写 `regular expression too big`（无警告）；`-s`/`-q` 不抑制警告已实测（B26/B27）；差分 B 组验证 | 已处置（M4-T3；病理边缘 D16） |
 | D8 | Linux | 长选项缩写：GNU getopt_long 接受无歧义前缀（如 `--line`）；本方仅精确名 | **已处置**：`args::LONG_OPTS` 50 项表（src/grep.c 声明序）+ glibc getopt_long 规则全集——精确优先/前缀按表序收集/等价类（同 val+has_arg：color≡colour、fixed-regexp≡fixed-strings、quiet≡silent）归首项/歧义消息含完整 token（带 `=值`）与候选列表（排除与首匹配等价项）/`requires an argument` 与 `doesn't allow an argument` 用解析后全名/required_argument 消费下一 argv（dash-like 亦消费）/optional_argument 仅 `=` 形式；`-u`/`--unix-byte-offsets` 遗留警告（每次出现一条，`-s`/`-q` 不抑制）；`--binary`/`--fixed-regexp` 别名接线；差分 A 组（A01–A35）验证 | 已处置（M4-T3） |
-| D9 | Linux | 正则错误文案：GNU 用自有引擎文案（如 BRE `[` → `Invalid regular expression`、ERE `(` → `Unmatched ( or \(`）；本方用 glibc regerror 文案（`Unmatched [ or [^` 等），多数不同 | 差分套件暂不覆盖非法正则文案；M4-T5 建立错误码→GNU 文案映射表。**M4-T3 范围扩展登记**：(1) 包装格式——GNU stage-1 错误为裸 `{prog}: {msg}`，本方为 `{prog}: invalid regular expression: {msg} (POSIX error N)`（实测 `a{}`、`{[}`）；(2) `-f` 来源模式加 `{prog}: {文件}:{行号}: {msg}` 前缀；(3) 多错误发射——GNU 按模式序发出全部 stage-1 错误后 exit(2)，本方发首个即停；(4) 文案同核但大小写差异实例：`a{999...}` 类 stage-1 ESIZE 为 GNU 大写 `Regular expression too big`、锚后段/前导溢出为 stage-2 小写 `regular expression too big`（后者本方已一致，B13/B77 验证） | M4-T5 |
+| D9 | Linux | 正则错误文案：GNU 用自有引擎文案（如 BRE `[` → `Invalid regular expression`、ERE `(` → `Unmatched ( or \(`）；本方用 glibc regerror 文案（`Unmatched [ or [^` 等），多数不同 | **已处置**（M4-T5）：(1) glibc regerror 与 GNU bundled 文案表逐码 0–16 **字节一致**（C 探针 gliberr.c 全表实测 + lib/regcomp.c:128-170 核对）→ 无需映射表；包装前缀（`invalid regular expression: … (POSIX error N)`）移除，改裸 `{prog}: {msg}`（登记的大小写差异实例随之消除：stage-1 ESIZE 大写 = glibc rc15 同文；stage-2 小写早已一致 B13/B77）。(2) 全部错误按模式序发射后 exit(2)（`compile_collected` 收集（模式索引, 错误）对；有错误则 stage-2 警告/too-big 全部不发——实测；`-s`/`-q` 不抑制——实测）。(3) `-f` 来源前缀 `{文件}:{行号}: `（行号 = 文件内 1 基含空行；`-f -` → `-`；pattern_file_name/update_patterns 源码核对 + probe13 实测：去重保留首现**及其 origin**——内联首现时文件侧重复行被去重、后续行保留原行号）。(4) BRE 归一化 `engine::normalize_bre` 消除 GNU 清除 RE_CONTEXT_INVALID_DUP 而 glibc 保留的 BADRPT rc13 分叉：**F1** 段首 `\{` → 字面量 `{`（GNU fallthrough 字面、无警告）、**F2** 连续重复 T2∈{`*`,`\{…\}`} 对 [atom..T1] 外插 `\(`…`\)` 包裹（BRE 组须转义形式）、**F3** 深度 0 `\)` 文案修正（glibc EPAREN → GNU ERPAREN "Unmatched ) or \)"，消息判据 + 类/转义跳过深度扫描）。(5) `-P` 错误无前缀（pcre2 原文，实测）。**边界登记**：`-f` 文件 NUL 模式仍报错（D6 另行处置）；前缀文件名非 UTF-8 走 lossy（同 D13 边界类）；GNU 大区间展开缓慢（D16(3)）。差分 RX 组（RX01–RX61）+ engine/posix 单测验证 | 已处置（M4-T5） |
 | D10 | Linux | 帮助/版本文本：按提示词要求本项目标明自身身份、不冒充 GNU 全文；`--color=bogus` 怪癖（打印帮助+rc0）已结构复现但文本不同 | 登记为有意差异；M5-T2 文档阶段复核结构一致性 | M5-T2 |
 | D11 | Linux | 写错误/管道关闭：GNU 默认 SIGPIPE 处置（实测 `grep \| head` → 141）；Rust 运行时忽略 SIGPIPE | **已处置**：main.rs 恢复 SIGPIPE 默认处置（shell 两侧实测 PIPESTATUS=141）；stdout 写失败 → 一次性 `{prog}: write error: {strerror}` + rc2（`-s` 不抑制、`-q` 无输出仍 rc0，均实测）；stderr 写失败被忽略（rc 不变，实测）；差分 closed_pipe_sigpipe_matches / write_error_devfull_matches / stderr_write_error_does_not_change_rc | 已处置（M2-T11） |
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | **已处置**：实测模型落地（R1 窗口 98304 + R2 行级粘滞 + 段级计数 + `-I` 分模式覆盖 + 消息流），详见「二进制检测实测语义基线」；边界登记：`-w/-x` 段级、管道窗口时序（GNU 同）、GNU 版本差异 | 已处置（M3-T3） |
@@ -53,7 +53,8 @@
 | 参数 | `-d/--directories` GNU argmatch 语义（精确优先/唯一前缀采用/多前缀 ambiguous/零个 invalid/大小写敏感/空值 ambiguous；rc1+Usage；消息引用随 locale：C → `'`、UTF-8 → `‘ ’`，右 quote `\'` 转义、控制字节三位八进制、`\t` 等命定转义）、`-D` 非法值 rc2（仅精确匹配） | GNU 一致（argmatch.c/quotearg.c 源码核对 + 实测） | E10,DA01–DA15,args 单测 | L-DONE | VERIFY |
 | 参数 | `--color=bogus` → 帮助+rc0（结构复现，文本 D10） | GNU 怪癖 | args 单测 | L-DONE(结构) | VERIFY |
 | 参数 | 缺参/未知选项文案（短：`invalid option -- 'X'`；长：`unrecognized option`；+Usage 行用 basename）；长选项缩写全规则（精确优先/前缀按表序/等价类归首/歧义消息含完整 token（带 `=值`）+候选列表排除等价项/`requires an argument`·`doesn't allow an argument` 用解析后全名/required 消费下一 argv（dash-like 亦消费）/optional 仅 `=`）；`-u`/`--unix-byte-offsets` 遗留警告（每次出现一条，`-s`/`-q` 不抑制） | GNU 一致（glibc getopt_long 规则 C 程序实测 + src/grep.c 表核对） | E01,E02,E04,E05,A01–A35,args 单测 | L-DONE | VERIFY |
-| 匹配 | 默认 BRE、`-G`、反向引用 `\1- \9`、区间 | glibc POSIX 一致 | T09,M13 | L-DONE | VERIFY（Apple 反向引用支持待测） |
+| 匹配 | 默认 BRE、`-G`、反向引用 `\1- \9`、区间；GNU 分叉归一化（段首 `\{` 字面量化、连续重复 `\(`…`\)` 包裹、深度 0 `)` 文案修正——D9 已处置） | GNU 一致（RE_SYNTAX_GREP 源码核对 + probe11–13；边界 D6/D9 登记） | T09,M13,RX15–RX34,engine 单测 | L-DONE | VERIFY（Apple 反向引用支持待测） |
+| 诊断 | stage-1 正则错误发射：裸 `{prog}: {msg}`（glibc 与 GNU 文案逐码一致）；全部错误按模式序发射后 exit(2)（stage-2 警告/too-big 全不发）；`-f` 来源 `{文件}:{行号}: ` 前缀（去重保留首现 origin；`-f -` → `-`）；`-s`/`-q` 不抑制；`-P` 无前缀 | GNU 一致（probe10–13 + grep.c/dfasearch.c/regcomp.c 核对） | RX01–RX61,差分 | L-DONE | VERIFY |
 | 匹配 | `-E` ERE、最左最长（`a\|ab` 于 `ab` → `ab`）；花括号/操作符两阶段管线（前导有效区间警告+退化、无效字面量化、非前导 stage-1 分类、锚后段族 ε/保留锚、溢出小写错误、`{0}` 退化移除前件） | GNU 一致（dfa.c/regcomp.c 源码核对 + 探测矩阵；边界 D4/D16） | T10,M12,B01–B90,engine 单测 | L-DONE | VERIFY |
 | 匹配 | `-F` 固定串、同起始最长优先 | GNU 一致 | T03,M09 | L-DONE | VERIFY |
 | 匹配 | `-v`、`-x`（覆盖语义=最左匹配覆盖整行，交替模式实测一致）、空模式 | GNU 一致 | T04,T05,M01,M03,M11 | L-DONE | VERIFY |
@@ -390,3 +391,62 @@ M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记�
     已按此渲染（差分归一化 @PROG@ 覆盖两者）。
 14. **大区间展开性能**：`a{2,32767}` 两端行为一致（rc0 命中 "aa"，手动
     核对）但 GNU 树展开超差分 harness 10s 超时——不入自动矩阵（D16 登记）。
+
+## BRE 归一化与 stage-1 错误发射实测语义基线（GNU grep 3.11，2026-12-22 探测批次 probe10–probe13 + 源码核对 lib/regcomp.c、src/grep.c、src/dfasearch.c）
+
+1. **文案表逐码一致**：GNU bundled regcomp.c 消息表（RE_BADPAT
+   "Invalid regular expression"、RE_ESCCHAR "Trailing backslash"、
+   RE_BADREF "Invalid back reference"、RE_BRACK "Unmatched [, [^, [:, [.,
+   or [="、RE_LPAREN "Unmatched ( or \\("、RE_BRACE "Unmatched \\{"、
+   RE_BADBR "Invalid content of \\{\\}"、RE_RANGE "Invalid range end"、
+   RE_BADRPT "Invalid preceding regular expression"、RE_END "Premature end
+   of regular expression"、RE_ESIZE "Regular expression too big"、RE_ERPAREN
+   "Unmatched ) or \\)"）与 glibc regerror 码 0–16 **字节一致**（C 探针
+   gliberr.c 全表实测 + 源码核对）→ 直接透传、无需映射；包装前缀移除。
+2. **stage-1 错误发射时序**：按模式序发出**全部**错误后 exit(2)（3 坏行
+   `-f` 文件 → `:1:`/`:2:`/`:3:` 三条；`-e 'a(' -e 'b[' -e 'c\'` → 三条
+   按序）；任一 stage-1 错误则 stage-2 警告/too-big **全部不发**（实测
+   `-e '{2}' -e 'a('` 与反序均仅错误一条）；`-s`/`-q` 不抑制模式错误
+   （实测）。
+3. **`-f` 前缀机制**（grep.c pattern_file_name/update_patterns 源码核对 +
+   probe13 实测）：patloc 记录（lineno, filename, fileline）区间；
+   `new_lineno = lineno − patloc[i-1].lineno + patloc[i-1].fileline` ≡
+   「模式在其来源文件内的 1 基行号」（含空行）；去重保留首现**及其
+   origin**——`-e 'a(' -f fbad3` → 内联 a( 裸消息、文件 a(（行 1）被去重、
+   b(/c( 保留原行号 `fbad3:2:`/`fbad3:3:`；反序 `-f fbad3 -e 'a('` →
+   `:1:`/`:2:`/`:3:`（内联去重）。命令行/`-e` 模式 filename="" → 裸消息；
+   `-f -` → `-`。
+4. **BRE 分叉根因**：GNU RE_SYNTAX_GREP = POSIX_BASIC & ~(
+   INVALID_INTERVAL_ORD | CONTEXT_INVALID_DUP)（regcomp.c 源码）；glibc
+   REG_BASIC 保留 INVALID_DUP → 已处理重复 T1（`*`、`\{…\}`、`\+`、`\?`）
+   后随 T2 ∈ {`*`, `\{…\}`} 报 BADRPT rc13（C 探针 glibcp：`a**`、
+   `a\{2\}*`、`a\{2\}\{3\}`、`a\?\{2\}`、`x\{2\}*` 全 rc13；`a\{2\}\+`
+   rc0——T2=`\+` 不触发）；GNU 允许嵌套（stage-1 fallthrough + stage-2
+   dfa closure 自然嵌套：`a**` ≡ a*、`a\{2\}\{3\}` ≡ a{6}，fa/fa6 实测
+   rc0）。
+5. **F1 段首 `\{` → 字面量 `{`**：GNU parse_expr OP_OPEN_DUP_NUM 案例因
+   INVALID_DUP 清除且无 INDEP_OPS → fallthrough CHARACTER（字面 `{`、
+   无警告——安装版实测 `x\ y`/`\ q`/`\{2\}` 均无告警）；余部照常解析
+   （`\{2\}` ≡ 字面 "{2}"，文件 "{2}" 实测 rc0）。段首（es）= parse_expr
+   首 token：模式首、`\|` 后、`\(` 后、锚后——`^` 锚判据 = GNU lasttok ∈
+   {END, LPAREN, OR}（连续第二个 `^` 为字面量，`^^x` 于 "^x" 实测 rc0）；
+   `$` 锚按位置（模式末或下一字符（跨反斜杠一位）为 `)`/`|`）；组闭 `\)`
+   后 es=假（dup 循环语境）。非段首 `\{` = 区间 token（两端同核，原样）。
+6. **F2 包裹**：T2 触发时对 [atom 起点, T1 终点] 外插 `\(`…`\)`（`]` 落入
+   两重复之间即避开 glibc INVALID_DUP 的相邻 token 检查——检查集仅
+   ASTERISK/OPEN_DUP_NUM）：`a**` → `\(a*\)*`、`a\{2\}\{3\}` →
+   `\(a\{2\}\)\{3\}`、`\(ab\)**` → `\(\(ab\)*\)*`、`a***` →
+   `\(\(a*\)*\)*`。**BRE 组必须 `\(`/`\)` 转义形式——裸 `(`/`)` 是字面量**
+   （首版实现误用裸括号 → 语义分叉 `a**` rc1，探测暴露后修正）。es 下
+   `*`/`\+`/`\?` 为字面量原子（fallthrough，`\|^*x` 于 "*x" 实测 rc0）。
+7. **F3 深度 0 `\)`**：GNU parse_expr RPAREN 案例 → REG_ERPAREN
+   "Unmatched ) or \)"（RE_SYNTAX_GREP 无 RE_UNMATCHED_RIGHT_PAREN_ORD）；
+   glibc → REG_EPAREN "Unmatched ( or \("。修正判据 = glibc 消息恰为
+   "Unmatched ( or \(" 且深度扫描发现深度 0 `\)`（`\(`→+1、`\)`→深度 0
+   命中否则 -1；类内容/其他转义跳过 2 字节；尾部孤立 `\` 不计——EESCAPE）
+   ——按消息判据对平台码值差异不敏感。未闭合组 `\(a`、`\(a\)\(b` 两端
+   均 EPAREN（不修正）；类内 `[\)]` 不算深度 0 闭合符。
+8. **`-P` 错误无前缀**：`-P -f` 坏文件 → 裸 pcre2 消息（实测）；`-P` 多
+   模式计数检查先于编译错误（保持，`-P -e x( -e y[` → 计数错误）。
+9. **NUL 模式**：GNU `-f` 文件 NUL 模式正常处理（rc0/1）；本方报
+   NulInPattern（D6 另行处置；前缀格式适用）。

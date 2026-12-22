@@ -43,7 +43,9 @@ unsafe extern "C" {
 pub enum EngineError {
     /// 模式含 NUL 字节：glibc/FreeBSD regcomp 无法表达（GNU 支持，差异 D6）。
     NulInPattern,
-    /// regcomp 失败：POSIX 错误码 + regerror 文案（与 GNU 措辞的对齐在 M4-T5）。
+    /// regcomp 失败：POSIX 错误码 + regerror 文案（**已对齐 GNU**，M4-T5/D9：
+    /// glibc 文案与 GNU bundled 表逐码一致；BRE 深度 0 `\)` 的 EPAREN→ERPAREN
+    /// 消息修正在 new() 内）。
     Regcomp(c_int, String),
     /// 垫片分配句柄失败。
     OutOfMemory,
@@ -64,8 +66,11 @@ impl std::fmt::Display for EngineError {
                     "pattern contains a NUL byte (unsupported by this engine)"
                 )
             }
-            EngineError::Regcomp(code, msg) => {
-                write!(f, "invalid regular expression: {msg} (POSIX error {code})")
+            EngineError::Regcomp(_code, msg) => {
+                // GNU 实测（D9 处置，M4-T5）：stage-1 错误为裸 `{prog}: {msg}`
+                // ——glibc regerror 文案与 GNU bundled 表逐码一致（0–16 全表
+                // 核对），无需映射；包装前缀（曾用于诊断自证）已移除。
+                write!(f, "{msg}")
             }
             EngineError::OutOfMemory => write!(f, "out of memory compiling pattern"),
             // PCRE 文案即 GNU 输出原文（同库），不再包装前缀。
@@ -119,6 +124,19 @@ impl PosixRegex {
             if rc != 0 {
                 let msg = regerror_text(handle, rc);
                 grs_re_free(handle);
+                // F3（D9 批，GNU 实测 + regcomp.c 核对）：BRE 深度 0 `\)`——
+                // glibc 报 EPAREN "Unmatched ( or \("，GNU parse_expr RPAREN
+                // 案例报 ERPAREN "Unmatched ) or \)"（RE_SYNTAX_GREP 无
+                // RE_UNMATCHED_RIGHT_PAREN_ORD）。按消息判据修正（码值平台
+                // 差异不敏感）。
+                let msg = if !extended
+                    && msg == "Unmatched ( or \\("
+                    && super::bre_depth0_rparen(pattern)
+                {
+                    "Unmatched ) or \\)".to_string()
+                } else {
+                    msg
+                };
                 return Err(EngineError::Regcomp(rc, msg));
             }
             Ok(Self { handle })
@@ -347,5 +365,33 @@ mod tests {
             m(b"\xc3\xa9", false, "aéb".as_bytes()),
             Some(Match::new(1, 3))
         );
+    }
+
+    #[test]
+    fn regcomp_error_gnu_aligned_f3() {
+        // D9 处置（M4-T5）：裸文案（无包装）+ F3 修正——BRE 深度 0 `\)`：
+        // glibc EPAREN → GNU ERPAREN "Unmatched ) or \)"（实测对照）。
+        let err = PosixRegex::new(br"\)", false, false).unwrap_err();
+        assert_eq!(err.to_string(), "Unmatched ) or \\)");
+        let err = PosixRegex::new(br"a\)\(", false, false).unwrap_err();
+        assert_eq!(err.to_string(), "Unmatched ) or \\)");
+        // 未闭合组 → EPAREN 保持（GNU 同文）
+        let err = PosixRegex::new(br"\(a", false, false).unwrap_err();
+        assert_eq!(err.to_string(), "Unmatched ( or \\(");
+        // ERE 不做 F3 修正（ERE `\)` 字面量、裸 `)` 字面量）
+        let err = PosixRegex::new(b"(", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "Unmatched ( or \\(");
+        // 类内 `\)` 不算深度 0 闭合符
+        let err = PosixRegex::new(br"[\)]", false, false);
+        assert!(err.is_ok());
+        // 其余文案 = glibc regerror（与 GNU bundled 表逐码一致，全表核对）
+        let err = PosixRegex::new(b"a{2,1}", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "Invalid content of \\{\\}");
+        let err = PosixRegex::new(b"[", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "Invalid regular expression");
+        let err = PosixRegex::new(b"a\\", false, false).unwrap_err();
+        assert_eq!(err.to_string(), "Trailing backslash");
+        let err = PosixRegex::new(b"a{32768}", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "Regular expression too big");
     }
 }

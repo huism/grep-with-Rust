@@ -228,7 +228,8 @@ fn dfa_interval(p: &[u8], i: usize) -> (usize, i64, i64) {
 /// POSIX ERE 括号类扫描（GNU/glibc 实测一致：类内反斜杠不转义；首个 `]`
 /// （`[`/`[^` 之后）为成员；`[:...:]` 为字符类）。返回类结束 `]` 后一
 /// 索引；未闭合返回 `p.len()`（余部整体视为类内——glibc 同报错）。
-fn class_end(p: &[u8], start: usize) -> usize {
+/// BRE 同规则（`pub(crate)`：normalize_bre/bre_depth0_rparen 复用）。
+pub(crate) fn class_end(p: &[u8], start: usize) -> usize {
     let mut j = start + 1;
     if j < p.len() && p[j] == b'^' {
         j += 1;
@@ -494,6 +495,338 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
         warnings,
         stage1_fatal,
         too_big,
+    }
+}
+
+/// BRE 区间 token _extent：自 `\{` 后（`from`）扫描区间内容，返回 token
+/// 结束索引（闭合 `\}` 后；未闭合/无效形态返回扫描停位——该形态 glibc/GNU
+/// 同报错（BADBR/EBRACE），extent 仅影响包裹边界、无害）。内容规则镜像
+/// fetch_number：数字段、可选 `,`+数字段；停于 `\}`（闭合）或余部。
+fn bre_interval_end(p: &[u8], from: usize) -> usize {
+    let mut k = from;
+    while k < p.len() && p[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k < p.len() && p[k] == b',' {
+        k += 1;
+        while k < p.len() && p[k].is_ascii_digit() {
+            k += 1;
+        }
+    }
+    if k + 1 < p.len() && p[k] == b'\\' && p[k + 1] == b'}' {
+        return k + 2;
+    }
+    // 未以 `\}` 闭合：区间必错（两端同核报错）——扫至首个 `\}` 或串尾，
+    // 保持后续 token 边界稳定。
+    while k < p.len() {
+        if k + 1 < p.len() && p[k] == b'\\' && p[k + 1] == b'}' {
+            return k + 2;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// `$` 锚判定（GNU fetch_token case '$'，BRE 位集）：模式末（left==0）或
+/// 下一字符（跨反斜杠一位）为 `)`/`|` → ENDLINE；否则字面量。
+fn dollar_anchor_next(p: &[u8], j: usize) -> bool {
+    if j >= p.len() {
+        return true;
+    }
+    if p[j] == b')' || p[j] == b'|' {
+        return true;
+    }
+    p[j] == b'\\' && j + 1 < p.len() && (p[j + 1] == b')' || p[j + 1] == b'|')
+}
+
+/// BRE 归一化扫描（M4-T5/D9 批：GNU RE_SYNTAX_GREP 清除 RE_CONTEXT_INVALID_DUP
+/// 而 glibc REG_BASIC 保留 → BADRPT 分叉的消除；lib/regcomp.c 源码核对 +
+/// 探测 probe11–13）。返回 NormScan（警告/标志恒空——安装版 GNU 对 BRE
+/// 不发任何 stage-2 警告，实测 `x\ y`/`\{2\}` 均无告警）：
+/// - **F1 段首 `\{` → 字面量 `{`**：GNU parse_expr OP_OPEN_DUP_NUM fallthrough
+///   （INVALID_DUP 清除、无 INDEP_OPS）→ 字面 `{`；glibc INVALID_DUP →
+///   BADRPT。段首（es）= parse_expr 首 token：模式首、`\|` 后、`\(` 后、
+///   锚后（`^` es 时锚、`$` 按位置锚）；组闭 `\)` 后 es=假（dup 循环语境）。
+/// - **F2 连续重复包裹**：重复算子 T2 ∈ {`*`, `\{…\}`} 紧随已处理重复 T1
+///   （`*`、`\{…\}`、`\+`、`\?`）→ GNU 允许嵌套（stage-1 fallthrough/stage-2
+///   closure 自然嵌套；实测 `a**` ≡ a*、`a\{2\}\{3\}` ≡ a{6}）、glibc
+///   INVALID_DUP 检查（仅 ASTERISK/OPEN_DUP_NUM 触发）报 BADRPT → 在
+///   [atom 起点, T1 终点] 外插 `\(`…`\)`（包裹原子+T1；BRE 组必须转义
+///   形式——裸括号是字面量；`\)` 落入两重复之间即避开检查）：`a**` →
+///   `\(a*\)*`、`a\{2\}\{3\}` → `\(a\{2\}\)\{3\}`、`\(ab\)**` →
+///   `\(\(ab\)*\)*`。
+///   T2 ∈ {\`\, `\?`} 不触发 → 不包裹。es 下 `*`/`\+`/`\?` 为字面量原子
+///   （fallthrough），非重复。
+/// - 其余原样透传（区间内容、`\)`/`\(`、类、字符——两端同核；`\)` 深度 0
+///   的消息差异 F3 在 posix 层修正）。
+pub fn normalize_bre(pattern: &[u8]) -> NormScan {
+    let mut out: Vec<u8> = Vec::with_capacity(pattern.len() + 8);
+    // es：下一 token 为 parse_expr 首（段首）——模式首真；`\|`/`\(`/锚后真；
+    // 原子/类/组闭后假。
+    let mut es = true;
+    // 末 token 为 `^` 锚（GNU fetch_token case '^'：lasttok ∈ {END, LPAREN,
+    // OR} 才锚——连续第二个 `^` 为字面量）。
+    let mut prev_anchor = false;
+    // 末原子在 out 中的起点（F2 包裹左界；组原子 = `\(` 时 out 起点）。
+    let mut atom_start: Option<usize> = None;
+    let mut prev_was_dup = false;
+    let mut group_stack: Vec<usize> = Vec::new();
+    let mut i = 0;
+    // F2 包裹：在 [atom_start, out.len()) 外插 `\(`…`\)`，随后 atom_start
+    // 移到 `\(`（新原子 = 组）。atom_start 恒 Some（prev_was_dup 前置必有
+    // 原子）。**BRE 组 = `\(`/`\)`——裸 `(`/`)` 是字面量（GNU/glibc 一致），
+    // 插入必须用转义形式。**
+    macro_rules! wrap_prev {
+        () => {
+            if let Some(a) = atom_start {
+                out.insert(a, b'\\');
+                out.insert(a + 1, b'(');
+                out.push(b'\\');
+                out.push(b')');
+                atom_start = Some(a);
+            }
+        };
+    }
+    while i < pattern.len() {
+        match pattern[i] {
+            b'\\' => {
+                let next = pattern.get(i + 1).copied();
+                match next {
+                    Some(b'{') if es => {
+                        // F1：段首 `\{` → 字面量 `{`（丢弃反斜杠）
+                        out.push(b'{');
+                        atom_start = Some(out.len() - 1);
+                        es = false;
+                        prev_was_dup = false;
+                        i += 2;
+                    }
+                    Some(b'{') => {
+                        // 区间 T：T2 触发集成员——先包裹（若 prev 为重复）
+                        if prev_was_dup {
+                            wrap_prev!();
+                        }
+                        let end = bre_interval_end(pattern, i + 2);
+                        out.extend_from_slice(&pattern[i..end]);
+                        i = end;
+                        es = false;
+                        prev_was_dup = true;
+                    }
+                    Some(b'(') => {
+                        group_stack.push(out.len());
+                        out.push(b'\\');
+                        out.push(b'(');
+                        i += 2;
+                        es = true;
+                        prev_was_dup = false;
+                        prev_anchor = false;
+                    }
+                    Some(b')') => {
+                        out.push(b'\\');
+                        out.push(b')');
+                        i += 2;
+                        if let Some(g) = group_stack.pop() {
+                            atom_start = Some(g);
+                        }
+                        // 深度 0 `\)`：GNU ERPAREN / glibc EPAREN——消息修正
+                        // 在 posix 层（F3）；字节原样。
+                        es = false;
+                        prev_was_dup = false;
+                    }
+                    Some(b'|') => {
+                        out.push(b'\\');
+                        out.push(b'|');
+                        i += 2;
+                        es = true;
+                        prev_was_dup = false;
+                        prev_anchor = false;
+                    }
+                    Some(n @ (b'+' | b'?')) => {
+                        out.push(pattern[i]);
+                        out.push(n);
+                        i += 2;
+                        if es {
+                            // fallthrough → 字面量原子
+                            atom_start = Some(out.len() - 2);
+                            es = false;
+                            prev_was_dup = false;
+                        } else {
+                            // T2 ∈ {\+,\?} 不在触发集 → 不包裹
+                            prev_was_dup = true;
+                        }
+                    }
+                    _ => {
+                        // 其他转义 = 字面量原子（尾部孤立 `\` 原样——glibc
+                        // EESCAPE 错误，两端同）
+                        let start = out.len();
+                        out.push(pattern[i]);
+                        match next {
+                            Some(n) => {
+                                out.push(n);
+                                i += 2;
+                            }
+                            None => {
+                                i += 1;
+                            }
+                        }
+                        atom_start = Some(start);
+                        es = false;
+                        prev_was_dup = false;
+                        prev_anchor = false;
+                    }
+                }
+            }
+            b'*' => {
+                if es {
+                    // fallthrough → 字面量原子（GNU/glibc 一致，实测 `\|^*x`）
+                    out.push(b'*');
+                    i += 1;
+                    atom_start = Some(out.len() - 1);
+                    es = false;
+                    prev_was_dup = false;
+                } else {
+                    if prev_was_dup {
+                        wrap_prev!();
+                    }
+                    out.push(b'*');
+                    i += 1;
+                    prev_was_dup = true;
+                }
+            }
+            b'[' => {
+                let start = out.len();
+                let end = class_end(pattern, i);
+                out.extend_from_slice(&pattern[i..end]);
+                i = end;
+                atom_start = Some(start);
+                es = false;
+                prev_was_dup = false;
+            }
+            b'^' => {
+                out.push(b'^');
+                i += 1;
+                if es && !prev_anchor {
+                    // 锚（GNU lasttok ∈ {END, LPAREN, OR}）→ parse_expr 返回
+                    // → 段首延续（es 保持真）；atom_start 不变（锚后 `*` 为
+                    // 字面量，非重复）
+                    prev_anchor = true;
+                } else {
+                    // 字面量 `^`（非段首，或连续第二个锚）
+                    atom_start = Some(out.len() - 1);
+                    es = false;
+                    prev_was_dup = false;
+                    prev_anchor = false;
+                }
+            }
+            b'$' => {
+                out.push(b'$');
+                i += 1;
+                if dollar_anchor_next(pattern, i) {
+                    // 锚（位置判定）→ parse_expr 返回 → 段首延续
+                    es = true;
+                    prev_anchor = false;
+                } else {
+                    atom_start = Some(out.len() - 1);
+                    es = false;
+                    prev_was_dup = false;
+                    prev_anchor = false;
+                }
+            }
+            _ => {
+                // 普通字符（BRE 裸 `+`/`?`/`(`/`)` 均字面量）
+                let start = out.len();
+                out.push(pattern[i]);
+                i += 1;
+                atom_start = Some(start);
+                es = false;
+                prev_was_dup = false;
+                prev_anchor = false;
+            }
+        }
+    }
+    NormScan {
+        bytes: out,
+        warnings: Vec::new(),
+        stage1_fatal: false,
+        too_big: false,
+    }
+}
+
+/// BRE 深度 0 `\)` 探测（F3 消息修正判据）：`\)` 在 `\(` 深度 0 → GNU
+/// parse_expr RPAREN 案例报 REG_ERPAREN（"Unmatched ) or \)"），glibc 报
+/// EPAREN（"Unmatched ( or \("）——文案修正用。类内容/其他转义跳过。
+pub(crate) fn bre_depth0_rparen(p: &[u8]) -> bool {
+    let mut depth: i32 = 0;
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            b'\\' => {
+                if i + 1 >= p.len() {
+                    return false; // 尾部反斜杠 → EESCAPE（非本修正范围）
+                }
+                match p[i + 1] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        if depth == 0 {
+                            return true;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+            b'[' => {
+                i = class_end(p, i);
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// 逐模式编译收集全部错误（GNU stage-1 时序实测：按模式序发出**全部**
+/// stage-1 错误后 exit(2)——`-e 'a(' -e 'b[' -e 'c\'` → 3 行；D9 处置）。
+/// 错误携带模式索引，runner 以之关联 `-f` 来源前缀（`{文件}:{行号}: `）。
+pub fn compile_collected(
+    kind: Kind,
+    patterns: &[Vec<u8>],
+    icase: bool,
+    anchored: bool,
+) -> Result<Matcher, Vec<(usize, EngineError)>> {
+    if patterns.is_empty() {
+        return Ok(Matcher::Empty);
+    }
+    match kind {
+        Kind::Fixed => Ok(Matcher::Fixed(FixedMatcher::new(patterns.to_vec(), icase))),
+        Kind::Bre | Kind::Ere => {
+            let extended = kind == Kind::Ere;
+            let mut res = Vec::with_capacity(patterns.len());
+            let mut errs = Vec::new();
+            for (k, p) in patterns.iter().enumerate() {
+                match PosixRegex::new(p, extended, icase) {
+                    Ok(r) => res.push(r),
+                    Err(e) => errs.push((k, e)),
+                }
+            }
+            if errs.is_empty() {
+                Ok(Matcher::Regex(res))
+            } else {
+                Err(errs)
+            }
+        }
+        Kind::Pcre => {
+            let [pat] = patterns else {
+                return Err(vec![(
+                    0,
+                    EngineError::Pcre("internal: -P only supports a single pattern".to_string()),
+                )]);
+            };
+            PcreMatcher::new(pat, icase, anchored, pcre::locale_is_utf8())
+                .map(Matcher::Pcre)
+                .map_err(|e| vec![(0, e)])
+        }
     }
 }
 
@@ -779,5 +1112,119 @@ mod tests {
             assert!(!s.stage1_fatal, "{pat}");
             assert!(s.bytes.starts_with(b"a\\{"), "{pat}: {:?}", s.bytes);
         }
+    }
+
+    // M4-T5/D9 批：BRE 归一化（F1 段首 `\{` 字面量化、F2 连续重复 `\(`…`\)`
+    // 包裹）与 F3 判据（GNU RE_SYNTAX_GREP 清除 RE_CONTEXT_INVALID_DUP、
+    // glibc 保留 → BADRPT 分叉消除；探测 probe11–13 + 源码核对）
+
+    #[test]
+    fn normalize_bre_f1_leading_brace() {
+        // 段首 `\{` → 字面量 `{`（GNU fallthrough 字面、无警告；glibc BADRPT 消除）
+        let cases: &[(&[u8], &[u8])] = &[
+            (br"\{2\}", b"{2\\}"),
+            (br"\{2,1\}", b"{2,1\\}"),
+            (br"\{2", b"{2"),
+            (br"\{2x\}", b"{2x\\}"),
+            (br"\{,\}", b"{,\\}"),
+            (br"\{2,3\}", b"{2,3\\}"),
+            (br"^\{2\}", b"^{2\\}"),         // 锚后 es 延续 → 仍段首
+            (br"a\|\{2\}", b"a\\|{2\\}"),    // `\|` 后 es
+            (br"\(\{2\}\)", b"\\({2\\}\\)"), // `\(` 后 es（`\}` 反斜杠保留）
+        ];
+        for &(pat, want) in cases {
+            let s = normalize_bre(pat);
+            assert_eq!(
+                s.bytes.as_slice(),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(pat)
+            );
+            assert!(s.warnings.is_empty());
+            assert!(!s.stage1_fatal && !s.too_big);
+        }
+        // 非段首：区间原样（glibc/GNU 同核区间语义）
+        let pats: &[&[u8]] = &[br"x\{2\}", br"\(a\)\{2\}", br"a\|b\{2\}"];
+        for &pat in pats {
+            let s = normalize_bre(pat);
+            assert_eq!(s.bytes, pat, "{:?}", String::from_utf8_lossy(pat));
+        }
+    }
+
+    #[test]
+    fn normalize_bre_f2_consecutive_dups() {
+        // T2 ∈ {`*`, `\{…\}`} 紧随重复 T1 → `\(`…`\)` 包裹（BRE 组须转义
+        // 形式——裸括号是字面量；`\)` 落入两重复之间避开 glibc INVALID_DUP
+        // 检查；GNU 嵌套语义保持）
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"a**", br"\(a*\)*"),
+            (br"a\{2\}\{3\}", br"\(a\{2\}\)\{3\}"),
+            (br"a\{2\}*", br"\(a\{2\}\)*"),
+            (br"a\?\{2\}", br"\(a\?\)\{2\}"),
+            (br"a\+*", br"\(a\+\)*"),
+            (b"ab**", br"a\(b*\)*"),
+            (b"[ab]**", br"\([ab]*\)*"),
+            (br"\(ab\)**", br"\(\(ab\)*\)*"),
+            (b"a***", br"\(\(a*\)*\)*"),
+            // 不触发/字面形态：原样
+            (br"a\+\*", br"a\+\*"),       // T2 = 转义字面 `*`
+            (br"a\{2\}\+", br"a\{2\}\+"), // T2 = `\+` 不在触发集
+            (b"**", b"**"),               // es fallthrough 字面 + 单重复
+            (br"\|^*x", br"\|^*x"),       // es `*` 字面量
+            (b"x*", b"x*"),
+        ];
+        for &(pat, want) in cases {
+            let s = normalize_bre(pat);
+            assert_eq!(
+                s.bytes.as_slice(),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(pat)
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_bre_es_tracking() {
+        // es（段首）跟踪：连续第二个 `^` 为字面量（GNU lasttok 规则）→ 其后
+        // 区间非段首原样；`$` 锚按位置（末端/跨反斜杠 `)`、`|`）
+        let s = normalize_bre(br"^^\{2\}");
+        assert_eq!(s.bytes, br"^^\{2\}");
+        let s = normalize_bre(br"^\{2\}");
+        assert_eq!(s.bytes, b"^{2\\}");
+        let s = normalize_bre(br"x$\|y");
+        assert_eq!(s.bytes, br"x$\|y"); // $ 跨反斜杠锚 + \| OR
+        let s = normalize_bre(br"x$");
+        assert_eq!(s.bytes, b"x$"); // 末端 $ 锚
+        let s = normalize_bre(b"x$y");
+        assert_eq!(s.bytes, b"x$y"); // $ 字面量
+    }
+
+    #[test]
+    fn bre_depth0_rparen_detection() {
+        // F3 判据：深度 0 `\)`（GNU ERPAREN）——类内容/深度内闭合不算
+        assert!(bre_depth0_rparen(br"\)"));
+        assert!(bre_depth0_rparen(br"a\)"));
+        assert!(bre_depth0_rparen(br"\(a\)\)"));
+        assert!(bre_depth0_rparen(br"[\)]\)"));
+        assert!(!bre_depth0_rparen(br"\(a\)"));
+        assert!(!bre_depth0_rparen(br"\(a\)\(b"));
+        assert!(!bre_depth0_rparen(br"[\)]"));
+        assert!(!bre_depth0_rparen(b")")); // 裸 ) 字面量
+        assert!(!bre_depth0_rparen(br"\(")); // 未闭合组 → EPAREN 非 ERPAREN
+        assert!(!bre_depth0_rparen(b"\\")); // 尾反斜杠 → EESCAPE
+    }
+
+    #[test]
+    fn compile_collected_emits_all_errors() {
+        // GNU stage-1 时序：全部模式错误按序收集（runner 逐条发射）
+        let pats: Vec<Vec<u8>> = vec![b"a(".to_vec(), b"x".to_vec(), b"b[".to_vec()];
+        let errs = compile_collected(Kind::Ere, &pats, false, false).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].0, 0);
+        assert_eq!(errs[1].0, 2);
+        // 全合法 → Ok
+        let ok = compile_collected(Kind::Ere, &[b"x".to_vec(), b"y".to_vec()], false, false);
+        assert!(ok.is_ok());
     }
 }
