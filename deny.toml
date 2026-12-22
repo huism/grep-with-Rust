@@ -1,0 +1,38 @@
+# cargo-deny 配置（M5-T3 供应链）。最小配置：依赖面小
+# （libc/cc 及 cc 的传递 shlex/find-msvc-tools；许可证全为
+# MIT OR Apache-2.0，经源码缓存核实——见 THIRD-PARTY.md）。
+#
+# 例外规则（GREP_PROMPT 第 6 节）：今后若在 ignore/bans/licenses
+# 添加任何例外，必须附理由、范围、到期时间与追踪项（本文件为唯一
+# 登记面）；不得用全局忽略绕过失败。
+
+[advisories]
+# RustSec 公告库检查；无已知例外。
+ignore = []
+
+[bans]
+# 依赖面小，不允许重复版本与通配版本要求。
+multiple-versions = "deny"
+wildcards = "deny"
+
+[licenses]
+# 白名单：MIT 与 Apache-2.0（双许可 crate 任一被允许即可）。
+allow = ["MIT", "Apache-2.0"]
+confidence-threshold = 0.8
+
+# grep-rs 自有 crate 无 license 字段——许可证为发布前待决项（GREP_PROMPT
+# 第 8 节：不虚构授权）。Cargo.toml `publish = false`（未发布工作区成员）
+# → 官方 `private.ignore` 路径跳过其许可证检查（cargo-deny 文档：
+# "workspace members will not have their license expression checked if
+# they are not published"；`unlicensed` 键已被上游移除——PR #611）。
+# 例外登记：理由=许可待决；范围=仅自有 crate（第三方依赖 libc/cc/
+# shlex/find-msvc-tools 全部有 license 字段且在 allow 白名单内）；
+# 到期=许可证决定落地时（发布前检查清单 M5-T6）；追踪项=docs/ROADMAP.md
+# M5-T6 + Cargo.toml license 注释。落地后：删除本节、Cargo.toml 回填
+# license 字段、恢复全量检查。
+[licenses.private]
+ignore = true
+
+[sources]
+# 仅允许 crates.io 官方 registry；禁止 git/路径依赖引入。
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

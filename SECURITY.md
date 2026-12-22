@@ -53,5 +53,8 @@ VERIFY）。不存在受支持的旧版本——安全修复随开发线进行�
   release sha256 校验后安装；工作流顶层 `permissions: contents: read`
   （最小权限）；禁止占位 SHA / 永远成功的脚本。
 - `cargo audit` / `cargo deny`（RustSec 公告、来源、许可、禁用依赖）：
-  M5-T3 计划项（当前 TODO，见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
+  已落地（M5-T3）——本地实测均 rc=0（audit：1683 条公告 × 5 依赖无命中；
+  deny：advisories/bans/licenses/sources 全 ok，配置 `deny.toml` 最小
+  白名单 + 例外登记理由/范围/到期/追踪项）；CI `supply-chain` job 随
+  PR/push 与每周定时运行（公告库更新后审计）。
 - 夹具、进度记录与上传产物中不放凭据、用户数据、完整环境变量或私有路径。

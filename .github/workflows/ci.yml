@@ -21,6 +21,11 @@ on:
     branches: [main, cc]
   pull_request:
     branches: [main]
+  # 每周定时：完整矩阵 + 公告库更新后的依赖审计（GREP_PROMPT §7；
+  # 扩展 locale/限时 fuzz/性能趋势随后续任务补充）
+  schedule:
+    - cron: "30 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -107,6 +112,18 @@ jobs:
         env:
           GREP_RS_REF_GREP: /usr/bin/grep
         run: cargo +1.85.0 test --locked --workspace
+
+  supply-chain:
+    name: supply chain (cargo audit + cargo deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install audit tools (user-level, from crates.io)
+        run: cargo install --locked cargo-audit cargo-deny
+      - name: cargo audit (RustSec advisories)
+        run: cargo audit
+      - name: cargo deny (advisories/bans/licenses/sources)
+        run: cargo deny check
 
   actionlint:
     name: actionlint

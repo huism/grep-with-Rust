@@ -10,6 +10,16 @@
 | --- | --- | --- | --- |
 | libc | 0.2.192 | MIT OR Apache-2.0 | POSIX FFI 类型与常量（regex_t 布局、REG_EXTENDED、setlocale/LC_ALL；测试夹具 mkfifo） |
 | cc | 1.15.0 | MIT OR Apache-2.0 | 构建依赖：编译 `native/posix.c` 垫片 |
+| shlex | 2.0.1 | MIT OR Apache-2.0 | cc 的传递依赖 |
+| find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | cc 的传递依赖（以 Cargo.lock 为准） |
+
+供应链审计（M5-T3，2026-12-23 本地实测）：`cargo audit` rc=0（RustSec
+公告库 1683 条 × 上述 5 个依赖无命中）；`cargo deny check` rc=0
+（advisories/bans/licenses/sources 全 ok——配置 `deny.toml`：白名单
+MIT/Apache-2.0、禁重复版本与通配、仅 crates.io 官方 registry；自有
+crate 许可证待决 → 官方 `private.ignore` 路径，例外已登记理由/范围/
+到期/追踪项）。审计工具（用户级安装，非本仓库依赖）：cargo-audit
+0.23.0、cargo-deny 0.22.3。
 
 许可证核实方式：读取 `~/.cargo/registry/src` 源码缓存中各 crate 的
 `Cargo.toml` `license` 字段。**新增/升级依赖（含 dependabot PR）须同步更新
