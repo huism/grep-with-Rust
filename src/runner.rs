@@ -14,8 +14,12 @@
 //! -r/-R 符号链接语义、目录环检测、include/exclude/exclude-from/exclude-dir
 //! basename 过滤、-d/-D 动作。
 //!
+//! `-P` PCRE2（M4-T1 已实现，GNU 3.11 实测模型，详见 `engine/pcre.rs` 与
+//! docs/COMPATIBILITY「-P PCRE2 实测语义基线」）：左端优先、单模式计数
+//! 检查、`-x` 锚定覆盖、UTF 模式随生效 locale、错误文案 = pcre2 原文。
+//!
 //! 批次 B 已知限制（明确报错或登记，不静默）：
-//! - `-P` 未实现 → 明确报错，绝不静默降级（M4-T1）。
+//! - PCRE2 运行库缺失（dlopen 失败）→ 明确报错（参照环境恒有库，登记）。
 //!
 //! 二进制检测（M3-T3 已实现，GNU 3.11 实测模型，详见 `binary.rs` 与
 //! docs/COMPATIBILITY.md「二进制检测实测语义基线」）：
@@ -84,22 +88,24 @@ fn search(
     if s.max_count == Some(0) {
         return 1;
     }
-    // 1. `-P` 未实现 → 明确报错，绝不静默降级
-    if s.kind == ArgKind::Pcre {
-        diag(
-            out,
-            err,
-            prog,
-            "-P/--perl-regexp is not implemented in this build (roadmap M4-T1); refusing to silently downgrade to -E",
-        );
-        return 2;
-    }
-    // 2. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）
+    // 1. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）
     let patterns = match resolve_patterns(s, prog, out, &mut stdin, err) {
         Ok(p) => p,
         Err(code) => return code,
     };
-    // 3. --exclude-from 文件读取（GNU 实测 G18：缺失文件 → 诊断 + rc2 中止，
+    // GNU 实测：-P 仅支持单模式——多模式（含内联 LF 拆分、-f 多行展开）→
+    // `{prog}: the -P option only supports a single pattern` rc2；计数检查
+    // 先于编译（非法正则 + 多模式 → 计数错胜）；-f 文件读取错误先行。
+    if s.kind == ArgKind::Pcre && patterns.len() > 1 {
+        diag(
+            out,
+            err,
+            prog,
+            "the -P option only supports a single pattern",
+        );
+        return 2;
+    }
+    // 2. --exclude-from 文件读取（GNU 实测 G18：缺失文件 → 诊断 + rc2 中止，
     //    不处理任何操作数；行语义与 -f 文件切分一致——登记，未单独实测）。
     let mut exclude_globs: Vec<Vec<u8>> = Vec::new();
     for path in &s.exclude_from {
@@ -113,22 +119,23 @@ fn search(
             }
         }
     }
-    // 4. 编译（ERE 前导 `*` 归一化 + 警告；差异 D7 处置）
+    // 3. 编译（ERE 前导 `*` 归一化 + 警告；差异 D7 处置；PCRE 错误文案 =
+    //    pcre2 原文，GNU 同库同文）
     let kind = match s.kind {
         ArgKind::Bre => Kind::Bre,
         ArgKind::Ere => Kind::Ere,
         ArgKind::Fixed => Kind::Fixed,
-        ArgKind::Pcre => unreachable!(),
+        ArgKind::Pcre => Kind::Pcre,
     };
     let normalized = normalize_patterns(kind, &patterns, prog, out, err);
-    let matcher = match engine::compile(kind, &normalized, s.ignore_case) {
+    let matcher = match engine::compile(kind, &normalized, s.ignore_case, s.line_regexp) {
         Ok(m) => m,
         Err(e) => {
             diag(out, err, prog, &e.to_string());
             return 2;
         }
     };
-    // 5. 文件名前缀规则（GNU 实测 H65b/H67/H79/H86）：
+    // 4. 文件名前缀规则（GNU 实测 H65b/H67/H79/H86）：
     //    show_name = 操作数 > 1 || （递归 && 存在目录操作数）；-h/-H 覆盖。
     //    「存在目录操作数」用 stat 预判（静默：错误诊断仍在展开时点发出，
     //    H69 流式语义）；递归无操作数 → 隐式 cwd 操作数（F12 实测）。
@@ -149,7 +156,7 @@ fn search(
         exclude_from: exclude_globs,
     };
     let mut traversal = Traversal::new(s, filters);
-    // 6. 模式优先级（实测：-q > -l/-L > -c > 行模式）
+    // 5. 模式优先级（实测：-q > -l/-L > -c > 行模式）
     let mode = if s.quiet {
         Mode::Quiet
     } else if s.list_mode == ListMode::WithMatch {
@@ -175,7 +182,7 @@ fn search(
             BinaryFiles::Binary => matches!(mode, Mode::Lines { .. }),
             BinaryFiles::WithoutMatch => true,
         };
-    // 7. 主循环
+    // 6. 主循环
     let mut st = Status::default();
     // 上下文模式的全局标志：此前任何输入发过上下文行（文件边界分隔，实测）
     let mut any_emitted = false;
@@ -630,7 +637,7 @@ fn search(
         return 2;
     }
     let _ = err.flush();
-    // 8. 状态聚合（实测：错误 → 2；选中 → 0；否则 1）
+    // 7. 状态聚合（实测：错误 → 2；选中 → 0；否则 1）
     if st.error {
         2
     } else if st.selected {
@@ -1125,10 +1132,34 @@ mod tests {
     }
 
     #[test]
-    fn p_not_implemented_error() {
-        let (_, err, code) = grep_str(&["-P", "x"], b"x\n");
+    fn pcre_patterns_work() {
+        // M4-T1：-P 走 PCRE2（左端优先、单模式计数检查、pcre2 错误文案）
+        let (out, _, code) = grep_str(&["-P", r"\d+"], b"abc123\n");
+        assert_eq!(out, b"abc123\n");
+        assert_eq!(code, 0);
+        let (_, _, code) = grep_str(&["-P", r"\d+"], b"abc\n");
+        assert_eq!(code, 1);
+        // 左端优先（与 POSIX 最左最长不同）：'a|ab' 于 "ab" → "a"
+        let (out, _, code) = grep_str(&["-Po", "a|ab"], b"ab\n");
+        assert_eq!(out, b"a\n");
+        assert_eq!(code, 0);
+        // -x 覆盖（锚定）：'a|ab' 于 "ab" → "ab"；'a' 于 "ab" → 无
+        let (out, _, code) = grep_str(&["-xPo", "a|ab"], b"ab\n");
+        assert_eq!(out, b"ab\n");
+        assert_eq!(code, 0);
+        let (_, _, code) = grep_str(&["-xP", "a"], b"ab\n");
+        assert_eq!(code, 1);
+        // 多模式（含内联 LF 拆分）→ 计数检查错误（GNU 实测文案）
+        let (_, err, code) = grep_str(&["-P", "-e", "a", "-e", "b"], b"a\n");
         assert_eq!(code, 2);
-        assert!(String::from_utf8_lossy(&err).contains("not implemented"));
+        assert!(String::from_utf8_lossy(&err).contains("only supports a single pattern"));
+        let (_, err, code) = grep_str(&["-P", "-e", "a\nb"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(String::from_utf8_lossy(&err).contains("only supports a single pattern"));
+        // 非法正则 → pcre2 原文 rc2（同库同文）
+        let (_, err, code) = grep_str(&["-P", "("], b"x\n");
+        assert_eq!(code, 2);
+        assert!(String::from_utf8_lossy(&err).contains("parenthesis"));
     }
 
     #[test]

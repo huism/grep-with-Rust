@@ -6,9 +6,11 @@
 //! 正则方案依据（详见 docs/COMPATIBILITY.md 与 docs/PROGRESS.md 设计决策）：
 //! - BRE/ERE 用 libc 的 POSIX `regcomp/regexec`（经 native/posix.c 垫片）：
 //!   支持反向引用（T09）与 POSIX 最左最长（T10 实测 `a|ab` 在 `ab` 上取 `ab`）。
-//! - 不用 `regex` crate 作主引擎：左端优先语义与不支持反向引用。
+//! - 不用 `regex` crate 作主引擎：POSIX 最左最长语义缺失（T09/T10）。
 //! - `-F` 固定字符串走纯 Rust 字节搜索（本目录 fixed.rs）。
-//! - `-P` 未实现：调用方必须明确报错，不得静默降级为 `-E`（M4-T1）。
+//! - `-P` 走 PCRE2（本目录 pcre.rs，dlopen 运行时垫片——左端优先语义、
+//!   选项位经验识别；GNU 3.11 实测模型见 COMPATIBILITY「-P PCRE2 实测
+//!   语义基线」；单模式限制由 runner 计数检查报错）。
 //!
 //! 已实测的引擎语义边界（glibc 3.x，对照 GNU grep 3.11）：
 //! - `.` 不匹配 NUL（GNU `-a` 模式下 `.` 匹配 NUL——差异 D5，待处置）；
@@ -18,9 +20,11 @@
 //!   与 GNU 一致；`-z` 模式待 M3-T4 对照）。
 
 pub mod fixed;
+pub mod pcre;
 pub mod posix;
 
 pub use fixed::FixedMatcher;
+pub use pcre::PcreMatcher;
 pub use posix::{EngineError, PosixRegex};
 
 /// 一个匹配区间（记录内字节偏移，半开 `[start, end)`）。
@@ -49,9 +53,11 @@ pub enum Kind {
     Ere,
     /// `-F` 固定字符串。
     Fixed,
+    /// `-P` PCRE2（左端优先；单模式限制由 runner 计数检查）。
+    Pcre,
 }
 
-/// 匹配器集合：多模式为或关系（GNU：`-e` 与位置模式合并）。
+/// 匹配器集合：多模式为或关系（GNU：`-e` 与位置模式合并；`-P` 单模式）。
 #[derive(Debug)]
 pub enum Matcher {
     /// 无任何模式（GNU 实测：空 `-f` 文件 → 无模式 → 一律不命中，rc=1）。
@@ -60,12 +66,21 @@ pub enum Matcher {
     Regex(Vec<PosixRegex>),
     /// `-F` 固定字符串。
     Fixed(FixedMatcher),
+    /// `-P` PCRE2（单模式；anchored = `-x` 覆盖语义）。
+    Pcre(PcreMatcher),
 }
 
 /// 编译入口。`patterns` 为已按字节保留的模式列表（可为空 → Matcher::Empty）。
 /// `icase` 对应 `-i`：正则路径用 REG_ICASE（glibc 实测在 UTF-8 locale 下做多字节
-/// 折叠，与 GNU 一致）；固定串路径做 ASCII 折叠（非 ASCII 折叠属 M4-T2，差异登记）。
-pub fn compile(kind: Kind, patterns: &[Vec<u8>], icase: bool) -> Result<Matcher, EngineError> {
+/// 折叠，与 GNU 一致）；固定串路径做 ASCII 折叠（非 ASCII 折叠属 M4-T2，差异登记）；
+/// PCRE 路径用 CASELESS 位。`anchored` 仅对 `Kind::Pcre` 有意义（`-x` 覆盖语义：
+/// 匹配期 ANCHORED|ENDANCHORED；GNU 实测）。
+pub fn compile(
+    kind: Kind,
+    patterns: &[Vec<u8>],
+    icase: bool,
+    anchored: bool,
+) -> Result<Matcher, EngineError> {
     if patterns.is_empty() {
         return Ok(Matcher::Empty);
     }
@@ -78,6 +93,21 @@ pub fn compile(kind: Kind, patterns: &[Vec<u8>], icase: bool) -> Result<Matcher,
                 res.push(PosixRegex::new(p, extended, icase)?);
             }
             Ok(Matcher::Regex(res))
+        }
+        Kind::Pcre => {
+            // GNU 实测：-P 仅支持单模式（计数检查在 runner 层先行报错；
+            // 此处防御）。UTF 模式按生效 locale codeset 判定（实测模型）。
+            let [pat] = patterns else {
+                return Err(EngineError::Pcre(
+                    "internal: -P only supports a single pattern".to_string(),
+                ));
+            };
+            Ok(Matcher::Pcre(PcreMatcher::new(
+                pat,
+                icase,
+                anchored,
+                pcre::locale_is_utf8(),
+            )?))
         }
     }
 }
@@ -118,6 +148,7 @@ impl Matcher {
         match self {
             Matcher::Empty => false,
             Matcher::Fixed(f) => f.is_match(rec),
+            Matcher::Pcre(p) => p.find_from(rec, 0).is_some(),
             Matcher::Regex(res) => res
                 .iter()
                 .any(|re| re.find_with_scratch(rec, scratch).is_some()),
@@ -137,6 +168,7 @@ impl Matcher {
         match self {
             Matcher::Empty => None,
             Matcher::Fixed(f) => f.find_from(rec, from),
+            Matcher::Pcre(p) => p.find_from(rec, from),
             Matcher::Regex(res) => {
                 if from > rec.len() {
                     return None;
@@ -164,6 +196,7 @@ impl Matcher {
         match self {
             Matcher::Empty => Vec::new(),
             Matcher::Fixed(f) => f.find_all(rec),
+            Matcher::Pcre(p) => p.find_all(rec),
             Matcher::Regex(res) => {
                 if res.len() == 1 {
                     return res[0].find_all_with_scratch(rec, scratch);
@@ -202,7 +235,7 @@ mod tests {
 
     #[test]
     fn compile_empty_is_never_match() {
-        let m = compile(Kind::Bre, &[], false).unwrap();
+        let m = compile(Kind::Bre, &[], false, false).unwrap();
         let mut s = Vec::new();
         assert!(!m.is_match(b"anything", &mut s));
         assert_eq!(m.find(b"anything", &mut s), None);
@@ -212,7 +245,7 @@ mod tests {
     #[test]
     fn compile_fixed_empty_pattern_matches_everything() {
         // GNU 实测：`-e ''` 命中所有记录（含空行）；`-v -e ''` 选中集为空（T04）
-        let m = compile(Kind::Fixed, &[b"".to_vec()], false).unwrap();
+        let m = compile(Kind::Fixed, &[b"".to_vec()], false, false).unwrap();
         let mut s = Vec::new();
         assert!(m.is_match(b"a", &mut s));
         assert!(m.is_match(b"", &mut s));
@@ -220,7 +253,7 @@ mod tests {
 
     #[test]
     fn multi_pattern_or() {
-        let m = compile(Kind::Bre, &[b"x".to_vec(), b"y".to_vec()], false).unwrap();
+        let m = compile(Kind::Bre, &[b"x".to_vec(), b"y".to_vec()], false, false).unwrap();
         let mut s = Vec::new();
         assert!(m.is_match(b"y", &mut s));
         assert!(!m.is_match(b"z", &mut s));

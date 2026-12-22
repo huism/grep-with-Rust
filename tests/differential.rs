@@ -83,12 +83,24 @@ struct RunResult {
 }
 
 fn run_one(prog: &Path, args: &[&[u8]], stdin: &[u8], cwd: &Path) -> RunResult {
+    run_one_locale(prog, args, stdin, cwd, "C")
+}
+
+/// 同 run_one 但 LC_ALL=locale（UTF-8 locale 差分组用；locale 不可用时
+/// 两侧同退化为 C——setlocale 失败行为一致，差分仍有效）。
+fn run_one_locale(
+    prog: &Path,
+    args: &[&[u8]],
+    stdin: &[u8],
+    cwd: &Path,
+    locale: &str,
+) -> RunResult {
     let mut child = Command::new(prog)
         .args(args.iter().map(|a| OsStr::from_bytes(a)))
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", locale)
         .env("TERM", "dumb")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -449,20 +461,8 @@ fn parse_error_cases() {
     diff_case("E15", &[b"-f", b"/tmp", b"x"], b"x\n", &[]); // -f 目录 → 错误
 }
 
-#[test]
-fn traversal_and_pcre_are_clear_errors() {
-    // `-P` 未实现必须明确报错（rc2），不得静默降级——GNU 会执行 PCRE，差异
-    // 已登记（M4-T1）。遍历/过滤（原 X01/X02/X04）已实现，改由差分用例
-    // （traversal_* 组）对照参照验证。此处断言本方形态：rc=2 + 诊断非空。
-    let args: Vec<&[u8]> = vec![b"-P", b"x"];
-    let tmp = TempDir::new("X03");
-    std::fs::write(tmp.0.join("a.txt"), b"x\n").unwrap();
-    let ours = run_one(Path::new(our_binary()), &args, b"", &tmp.0);
-    assert_eq!(ours.status, "code:2", "用例 X03 应 rc=2: {ours:?}");
-    assert!(!ours.stderr.is_empty(), "用例 X03 应有诊断");
-    let text = String::from_utf8_lossy(&ours.stderr);
-    assert!(text.contains("not implemented"), "用例 X03: {text}");
-}
+// 历史注记：原 X01–X04「遍历/PCRE 明确报错」断言已失效——遍历（traversal_*
+// 组）与 `-P`（pcre_* 组）均已实现并差分对照。
 
 // ---------------------------------------------------------------------------
 // M2-T11：写错误 / SIGPIPE（GNU 3.11 实测登记，差异 D11 处置验证）
@@ -1796,4 +1796,163 @@ fn non_utf8_diagnostic_names() {
         std::fs::set_permissions(&np, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         assert_runs_same("N07", &args, b"", &ours, &theirs, &refg);
     }
+}
+
+// ---------------------------------------------------------------------------
+// M4-T1：-P PCRE2（GNU grep 3.11 实测模型；探测批次 probe2/3/4 + GNU shell
+// 探针，登记于 docs/COMPATIBILITY「-P PCRE2 实测语义基线」）。参照 -P 用
+// PCRE2 10.46（同机 libpcre2-8.so.0 → 错误文案同库同文，可逐字节断言）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pcre_semantics_cases() {
+    // 基本 PCRE2 功能（GNU 实测：lookbehind/非贪婪/反向引用/\b 全支持）
+    diff_case("P01", &[s("-P"), s(r"\d+")], b"abc123\n", &[]);
+    diff_case("P02", &[s("-P"), s(r"(?<=a)bc")], b"abc\nzz\n", &[]);
+    diff_case("P03", &[s("-P"), s("a+?")], b"aaa\n", &[]);
+    diff_case("P03o", &[s("-Po"), s("a+?")], b"aaa\n", &[]); // 非贪婪区间 "a"
+    diff_case("P04", &[s("-P"), s(r"(ab)\1")], b"abab\nab\n", &[]);
+    diff_case("P05", &[s("-P"), s(r"\babc\b")], b"abc\nxabcx\n", &[]);
+    // 左端优先（PCRE 原生）vs POSIX 最左最长（对照 -E）
+    diff_case("P06", &[s("-Po"), s("a|ab")], b"ab\n", &[]); // -P → "a"
+    diff_case("P06e", &[s("-Eo"), s("a|ab")], b"ab\n", &[]); // -E → "ab"
+    // -x 覆盖语义（锚定回溯：GNU 实测 'a|ab' 于 "ab" → "ab"）
+    diff_case("P07", &[s("-xP"), s("a|ab")], b"ab\n", &[]);
+    diff_case("P07b", &[s("-xPo"), s("a|ab")], b"ab\n", &[]); // 覆盖区间发出
+    diff_case("P07c", &[s("-xP"), s("a")], b"ab\n", &[]); // 不覆盖 → rc1
+    diff_case("P07d", &[s("-xP"), s("ab")], b"xab\n", &[]);
+    diff_case("P07e", &[s("-xvP"), s("a")], b"b\n", &[]); // -x -v 组合
+    // -w 边界（引擎层边界检查，engine 无关）
+    diff_case("P08", &[s("-wP"), s("foo")], b"afoo foo\n", &[]);
+    diff_case("P08b", &[s("-wP"), s("foo")], b"_foo_\n", &[]); // rc1（_ 词字符）
+    // -i（ASCII 折叠；UTF-8 Unicode 折叠无 UCP → 见 locale 组 U08）
+    diff_case("P09", &[s("-iP"), s("abc")], b"ABC\n", &[]);
+    // -v
+    diff_case("P10", &[s("-vP"), s("b")], b"ab\nzz\n", &[]);
+    // 空模式（GNU 实测：命中一切；-o 零宽不发但 rc0）
+    diff_case("P11", &[s("-P"), s("")], b"x\ny\n", &[]);
+    diff_case("P11b", &[s("-Pq"), s("")], b"x\n", &[]);
+    diff_case("P11c", &[s("-Pc"), s("")], b"x\n", &[]); // "1"
+    diff_case("P11d", &[s("-Po"), s("")], b"ab\n", &[]); // 无输出 rc0
+    diff_case("P11e", &[s("-Po"), s("a*")], b"ab\n", &[]); // "a"（零宽位跳过）
+    // $ 尾随换行规则（记录字节模型与 POSIX 路径一致）
+    diff_case("P12", &[s("-P"), s("b$")], b"ab\n", &[]);
+    // -b 偏移与 -E 一致（记录起始 + 区间起点）
+    diff_case("P13", &[s("-boP"), s("b")], b"ab\ncd\n", &[]);
+    diff_case("P13b", &[s("-boE"), s("b")], b"ab\ncd\n", &[]);
+    // -o 多区间非重叠
+    diff_case("P14", &[s("-Po"), s("a")], b"aba\n", &[]); // a\na
+    // 动词/序列
+    diff_case("P15", &[s("-P"), s("a\\Rb")], b"a\rb\n", &[]); // \R = 换行序列
+    diff_case("P15b", &[s("-Po"), s(r"(ab)\g{1}")], b"abab\n", &[]);
+    // 多模式 → 计数检查（GNU 文案逐字节；先于编译/正则错误）
+    diff_case(
+        "P16",
+        &[s("-e"), s("a"), s("-e"), s("b"), s("-P")],
+        b"a\n",
+        &[],
+    );
+    diff_case("P16b", &[s("-P"), s("-e"), b"a\nb"], b"a\n", &[]); // 内联 LF 拆分
+    diff_case(
+        "P16c",
+        &[s("-P"), s("-e"), s("["), s("-e"), s("b")],
+        b"a\n",
+        &[],
+    );
+    // 非法正则 → pcre2 原文（同库同文，rc2）
+    diff_case("P17", &[s("-P"), s("(")], b"x\n", &[]);
+    diff_case("P17b", &[s("-P"), s("[")], b"x\n", &[]);
+    diff_case("P17c", &[s("-P"), s("a{2,1}")], b"x\n", &[]);
+    diff_case("P17d", &[s("-xP"), s("(")], b"x\n", &[]);
+    // 二进制消息 + -P + --label（消息名 = 标签原始字节）
+    diff_case(
+        "P18",
+        &[s("--label"), s("L"), s("-P"), s("a")],
+        b"a\0b\n",
+        &[],
+    );
+    // -f 模式文件：单模式可行；多行 → 计数错；缺失 → -f 诊断先行；
+    // 空文件（零模式）→ rc1（GNU 实测，与无模式语义一致）
+    diff_case(
+        "P19",
+        &[s("-f"), s("pat"), s("-P")],
+        b"a\n",
+        &[("pat", b"a\n")],
+    );
+    diff_case(
+        "P19b",
+        &[s("-f"), s("pat"), s("-P")],
+        b"a\n",
+        &[("pat", b"a\nb\n")],
+    );
+    diff_case("P19c", &[s("-f"), s("nof"), s("-P")], b"a\n", &[]);
+    diff_case(
+        "P19d",
+        &[s("-f"), s("zpat"), s("-P")],
+        b"x\n",
+        &[("zpat", b"")],
+    );
+    // 匹配器冲突（解析层，既有 E 组同型）
+    diff_case("P20", &[s("-P"), s("-E"), s("x")], b"x\n", &[]);
+    // NUL 内嵌模式（-f 字节语义；GNU 支持，D6 的 -P 路径）
+    // 注：shell 夹具无法表达 NUL 模式文件——由 runner 单测覆盖
+    // （PcreMatcher::new 含 NUL 模式编译 + 匹配）。
+    // 遍历 + -P 组合（流式展开引擎无关）
+    diff_tree(
+        "P21",
+        &[s("-rP"), s("\\d+")],
+        b"",
+        &[("tree/a.txt", b"x1\n"), ("tree/b.txt", b"zz\n")],
+        noop,
+        noop,
+    );
+}
+
+/// locale 差分用例（run_one_locale 两侧同 locale）。
+fn diff_case_locale(id: &str, locale: &str, args: &[&[u8]], stdin: &[u8]) {
+    let tmp = TempDir::new(id);
+    let arg_refs: Vec<&[u8]> = args.to_vec();
+    let ours = run_one_locale(Path::new(our_binary()), &arg_refs, stdin, &tmp.0, locale);
+    let refg = find_reference();
+    let theirs = run_one_locale(&refg, &arg_refs, stdin, &tmp.0, locale);
+    assert_runs_same(id, &arg_refs, stdin, &ours, &theirs, &refg);
+}
+
+#[test]
+fn pcre_utf8_locale_cases() {
+    // M4-T1：UTF 模式随生效 locale codeset（GNU 实测：en_US.utf8/C.utf8 →
+    // UTF-8；C/POSIX → 字节模式）。UCP 恒不置位（\w 不匹配 é——与 GNU 一致）。
+    // U01/U01c：'.' 于 é——UTF-8 locale 字符匹配（2 字节），C locale 字节匹配
+    diff_case_locale("U01", "en_US.utf8", &[s("-P"), s(".")], b"\xc3\xa9\n");
+    diff_case_locale("U01o", "en_US.utf8", &[s("-Po"), s(".")], b"\xc3\xa9\n");
+    diff_case_locale("U01c", "C", &[s("-Po"), s(".")], b"\xc3\xa9\n"); // c3/a9 两区间
+    diff_case_locale("U01u", "C.utf8", &[s("-Po"), s(".")], b"\xc3\xa9\n");
+    // U02：\w+ 于 é——UTF 模式但无 UCP → 不匹配（GNU 实测 rc1）
+    diff_case_locale("U02", "en_US.utf8", &[s("-P"), s(r"\w+")], b"\xc3\xa9\n");
+    // U03：\p{L}+ 于 é——Unicode 属性表（UTF 模式即可）
+    diff_case_locale(
+        "U03",
+        "en_US.utf8",
+        &[s("-Po"), s(r"\p{L}+")],
+        b"\xc3\xa9\n",
+    );
+    // U04：非法 UTF-8 主语 → PCRE2 负 rc → 本方按无匹配（rc1 静默）——与
+    // GNU 一致（GNU 对「无单 token 命中」的非法记录同样 rc1 静默）。
+    diff_case_locale("U04", "en_US.utf8", &[s("-P"), s(".")], b"\xff\xfe\n");
+    // 登记 D15（不在此断言）：非法编码记录在 UTF-8 locale 下 GNU 的
+    // 分路径行为——单 token 模式（'a'/'.'/[ab]/\w）经快速路径命中
+    // （行模式抑制+消息+rc0、-c 计数），-o 经分段/惰性跳过产出区间；
+    // 本方当前对非法主语一律无匹配（PCRE2 负 rc）。探测数据与机制分析
+    // 见 COMPATIBILITY D15；完整对齐归 M4-T2（locale 全组）。
+    // U05：\X 扩展簇（UTF 模式）
+    diff_case_locale("U05", "en_US.utf8", &[s("-Po"), s(r"\X")], b"\xc3\xa9\n");
+    // U06：\b 与无 UCP 词构成（é 非词字符 → \bx 命中）
+    diff_case_locale("U06", "en_US.utf8", &[s("-Po"), s(r"\bx")], b"\xc3\xa9x\n");
+    // U07：ASCII 折叠正常
+    diff_case_locale("U07", "en_US.utf8", &[s("-iP"), s("abc")], b"ABC\n");
+    // U08：非 ASCII 折叠——无 UCP → é 模式不匹配 É（GNU 实测 rc1；
+    // Unicode 折叠属 M4-T2 登记）
+    diff_case_locale("U08", "en_US.utf8", &[s("-iP"), b"\xc3\xa9"], b"\xc3\x89\n");
+    // U09：C locale 对照（字节模式：'.' 匹配单字节 c3）
+    diff_case_locale("U09", "C", &[s("-P"), s(".")], b"\xc3\xa9\n");
 }

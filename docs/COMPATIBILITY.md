@@ -20,7 +20,7 @@
 | 编号 | 平台/范围 | 差异 | 处置 | 关联任务 |
 | --- | --- | --- | --- | --- |
 | D1 | 开发机 | PATH 默认 `grep` 为 ugrep 7.8.4 | 基线调用一律 `/usr/bin/grep` 绝对路径；工具脚本校验 GNU 身份 | M0-T1（已处置） |
-| D2 | Linux 本机 | 无 pcre2 开发头文件（运行时库存在） | `-P` 明确报错未实现，绝不静默降级；依赖策略待定（CI 装 libpcre2-dev / 构建探测 / 动态加载） | M4-T1（BLOCKED） |
+| D2 | Linux 本机 | 无 pcre2 开发头文件（运行时库存在） | **已处置**：动态加载策略落地——dlopen `libpcre2-8.so.0` + 手写 extern 声明（选项位经验识别，无头文件依赖）；加载失败明确报错（`PcreUnavailable`，参照环境恒有库、不可差分对照——登记） | 已处置（M4-T1） |
 | D3 | macOS | 全部行为未实测 | 保持 VERIFY，不标 DONE | 各任务 |
 | D4 | Linux | ERE 未配对 `{`（如 `a{2`）：GNU 视为字面量（rc 0/1），glibc regcomp 报 `Unmatched \{`（本方 rc2） | 暂登记；M4-T3 评估模式归一化（ERE 中不构成合法区间的 `{` 转义为 `\{`） | M4-T3 |
 | D5 | Linux | `.` 匹配 NUL：GNU `-a` 文本模式下 `.` 匹配 NUL 字节；glibc `.` 不匹配 | 暂登记（仅 `-a`/文本模式 + 含 NUL 记录 + `.` 模式交集时可见）；M3-T3 二进制实现时评估 | M3-T3/M4 |
@@ -33,6 +33,7 @@
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | **已处置**：实测模型落地（R1 窗口 98304 + R2 行级粘滞 + 段级计数 + `-I` 分模式覆盖 + 消息流），详见「二进制检测实测语义基线」；边界登记：`-w/-x` 段级、管道窗口时序（GNU 同）、GNU 版本差异 | 已处置（M3-T3） |
 | D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方曾 lossy 转换 | **已处置**：file_diag/bin_diag 改原始字节 write_all（名字/标签全链路字节精确；数据/前缀路径早已字节精确）；差分 non_utf8_diagnostic_names（N01–N08）验证。**同批发现修复**：长选项空格形式值参数被误作位置参数（parse_long 索引推进；N04 暴露）。边界登记：非 UTF-8 argv[0] 前缀仍 lossy（极罕见，未修） | 已处置（M3-T5） |
 | D14 | Linux | `2>&1` 合并捕获时 stdout/stderr 顺序：GNU 保持处理顺序（stderr 无缓冲、诊断前刷新 stdout）；本方 BufWriter 延迟刷新（合并序=全部 stdout 后全部 stderr） | **已处置**：每条诊断写前刷新 stdout、写后立即刷新 stderr（diag/file_diag/bin_diag 统一）；差分 traversal_merged_stream_order 合并字节一致 | 已处置（M3-T1/T2 同批） |
+| D15 | Linux | UTF-8 locale 下含非法编码字节的记录：GNU 按输出模式分路径——单 token 模式（`a`/`.`/`[ab]`/`\w`）经快速路径命中（行模式抑制+消息+rc0、`-c` 计数、`-l/-L/-q` 原始选中）；`-o` 对全部模式经分段/惰性跳过产出区间（`a\|b` 于 `a\xffb` → `a`+`b` 两区间、偏移跳过非法字节）；`-c`/行模式对多 token 模式（`a\|b`/`(a)`/`a?` 等）不命中（rc1）。PCRE2-UTF 本身对非法主语恒错误（rc=-23 非法字节 / -8 截断序列——真值矩阵实测）。本方当前对非法主语一律无匹配（负 rc → None），与 GNU 的 `-c`/行模式多 token 行为一致、与单 token 快速路径及 `-o` 分段行为不一致 | 登记（探测数据完整存档：模式形状矩阵 × 主语矩阵 + PCRE2 真值矩阵，见会话记录与「-P PCRE2 实测语义基线」15/16）；完整对齐需建模 GNU 内部分路径，归 M4-T2（locale 全组）处置；C locale 不受影响（无编码检查，两侧一致） | M4-T2 |
 
 ## 行为矩阵
 
@@ -73,7 +74,7 @@
 | 遍历 | `-r -R -d -D --include --exclude --exclude-from --exclude-dir`、链接/环/断链/权限 | **已对齐**：流式展开 + `-d/-r/-R` 后者优先 + basename 过滤 + 环检测（详见「目录遍历实测语义基线」；D14 同批处置） | 差分 traversal_* 组 + traverse 单测 | L-DONE | VERIFY |
 | 二进制 | `-a -I -U --binary-files=`、检测启发式、消息流 | **已对齐**（D12 已处置）：窗口 98304 + 行级粘滞 + 段级计数 + `-I` 分模式覆盖；`-U` 遗留无效果保持 | 差分 B/W/R/S 组 + cli | L-DONE | VERIFY |
 | `-z`/`-Z`/`-U` 平台差异 | GNU `-Z`=--null；Apple `-Z`=gzip 输入；GNU `-U`=遗留 | 平台分别断言 | — | Linux 侧 DONE（`-Z`/`-U` 实测） | VERIFY（Apple `-Z` 语义待测） |
-| `-P` PCRE | 参照支持（PCRE2 10.46） | **未实现**：明确报错不降级（D2） | X03 | BLOCKED（M4-T1 依赖策略） | VERIFY（Apple 是否支持待测） |
+| `-P` PCRE | 参照支持（PCRE2 10.46） | **已对齐**（D2 已处置：dlopen 策略）：左端优先、单模式计数检查、`-x` 锚定覆盖、UTF 模式随 locale、错误文案=pcre2 原文；非法编码记录差异 D15 登记 | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE（D15 边界） | VERIFY（Apple 是否支持待测） |
 | locale | LC_ALL=C 字节语义；UTF-8 locale 基础（REG_ICASE 折叠、setlocale 接线） | 部分 | runner 单测（C） | L-DONE(C)/VERIFY(UTF-8 全组) | VERIFY |
 | 环境 | GREP_OPTIONS 被 GNU 3.11 忽略（实测）；TERM=dumb 无色；POSIXLY_CORRECT 生效 | GNU 一致 | 差分环境隔离 | L-DONE | VERIFY |
 | 信号/管道 | SIGPIPE 默认处置（141）；stdout 写失败 → 一次性写错误诊断 + rc2（`-s` 不抑制）；stderr 失败忽略 | **已对齐**（D11 已处置）：main.rs 恢复默认处置 + runner 写错误诊断/末尾刷新语义 | 差分（关闭管道、/dev/full ×2） | L-DONE | VERIFY |
@@ -215,3 +216,62 @@ traversal_* 组与 src/traverse.rs 单测）：
     权限诊断与匹配行交错序两侧一致）；本方 diag/file_diag/bin_diag 统一
     「写前刷新 stdout、写后刷新 stderr」，差分 traversal_merged_stream_
     order 以 O_APPEND 同文件合并捕获逐字节验证。
+
+## -P PCRE2 实测语义基线（GNU grep 3.11 / PCRE2 10.46，2026-12-22 探测批次 probe2–probe7 + shell 矩阵）
+
+M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记录）：
+
+1. **依赖策略（D2 处置）**：dlopen `libpcre2-8.so.0`（RTLD_NOW）+ 手写 extern
+   声明（无头文件环境）；dlopen/dlsym 失败 → 明确报错 rc2（`PcreUnavailable`
+   文案本方自定——参照环境恒有库，该分支不可差分对照，登记）。
+2. **左端优先**（PCRE 原生）：`-Po 'a|ab'` 于 `ab` → `a`（对照 `-Eo` → `ab`
+   最左最长，P06/P06e 实测）。
+3. **单模式限制**：模式数 >1（含内联 LF 拆分、`-f` 多行展开）→
+   `{prog}: the -P option only supports a single pattern` rc2；计数检查先于
+   编译（非法正则 + 多模式 → 计数错胜）；`-f` 文件读取错误先于计数检查；
+   零模式（空 `-f` 文件）→ rc1（与无模式一致）。
+4. **编译选项**：CASELESS（`-i`）| UTF（生效 locale 的 codeset 为 UTF-8 时；
+   `nl_langinfo(14)` 实测：C/POSIX → `ANSI_X3.4-1968`，C.utf8/en_US.utf8 →
+   `UTF-8`）。UCP/MULTILINE 恒不置位（实测：UTF-8 locale 下 `\w+` 不匹配
+   é、`-z` 记录内 `^` 不匹配换行后）。locale 解析序：LC_ALL > LC_CTYPE >
+   LANG > C（LC_ALL=C 压制 LANG/LC_CTYPE 的 UTF-8——实测）。
+5. **选项位经验识别**（无头文件，逐位电池验证）：编译期 CASELESS=0x08、
+   UTF=0x80000、MULTILINE=0x400、DOTALL=0x20、UCP=0x20000、UNGREEDY=0x40000
+   （后四者 GNU -P 不使用）；匹配期 ANCHORED=0x80000000、ENDANCHORED=
+   0x20000000。
+6. **`-x` 覆盖语义**：匹配期 ANCHORED|ENDANCHORED——最左优先回溯至覆盖
+   （`a|ab` 于 `ab` → `ab`；`-xPo` 发覆盖区间；`a` 于 `ab` → rc1）。
+7. **错误文案**：编译失败 → `{prog}: {pcre2 原文}` rc2
+   （pcre2_get_error_message——同库同文，字节一致：`missing closing
+   parenthesis` / `missing terminating ] for character class` /
+   `numbers out of order in {} quantifier` 等实测）。
+8. **`$`/`\Z`/`\z` 尾随换行规则**：PCRE2 原生（`$` 匹配尾随 `\n` 前、`\Z`
+   同、`\z` 绝对尾）——记录字节模型与 POSIX 路径一致，无需主语裁剪。
+9. **`-o` 零宽/前进规则**：零宽不打印但算命中（rc0）；`|a` → 空匹配 rc0
+   无输出；`a*` 于 `ab` → `a`；多区间非重叠（`a` 于 `aba` → `a`+`a`）。
+10. **`-w`**：引擎层边界检查（engine 无关）：`-wP foo` 于 `afoo foo` 命中、
+    `_foo_` 不中（与 POSIX 路径同模型）。
+11. **`-b` 偏移**：记录起始 + 区间起点（`-boP`/`-boE` 一致实测）。
+12. **`-i`**：ASCII 折叠（CASELESS 无 UCP）；UTF-8 locale 下 é 不折叠 É
+    （rc1 实测）——Unicode 折叠归 M4-T2。
+13. **交互**：`-v`/`-x -v`/`-q`/`-c`/`-l`/`-L` 与 NUL 二进制消息（`--label`
+    原始字节）行为与既有模型一致（P10/P11/P18/P07e 实测）；`-P` 与 `-E/-F`
+    冲突在解析层报错（E 组同型）。
+14. **NUL 内嵌模式**：PCRE2 长度传递可编译（GNU `-f` 字节语义一致；
+    runner 单测覆盖）。
+15. **非法编码记录（D15 登记，本方未对齐）**：UTF-8 locale 下含非法字节的
+    记录——PCRE2-UTF 真值矩阵：恒错误（rc=-23 非法字节 / -8 截断序列，
+    与模式无关）。GNU 实测分路径：`-o` 对全部模式产出区间（分段/惰性跳过
+    语义：`a.b` 于 `a\xffb` 不中、`a|b` 中 `a`+`b`、偏移跳过非法字节）；
+    `-c`/行模式/`-l/-L/-q` 仅单 token 模式（`a`/`.`/`[ab]`/`\w`）命中
+    （行模式抑制+消息+rc0），多 token 模式（`a|b`/`(a)`/`a?`/`a|`/`x|a`/
+    `|a`）不中（rc1）；`-I` 下单 token 仍选中（rc0）且抑制输出、无消息；
+    `-s` 不抑制消息；`-z` 下编码检查仍生效（消息+rc0）；`-a` 禁用（原样
+    输出）；消息名=输入名（文件真实路径）；每输入一次、事件行（matched||
+    sel）触发。本方当前：负 rc → 无匹配（与 GNU `-c`/行模式多 token 一致，
+    与单 token 快速路径及 `-o` 分段不一致）；C locale 不受影响（无编码
+    检查，两侧全一致）。
+16. **登记边界**：GNU 内部分路径机制未逆向（快速路径谓词/分段实现）；
+    `-m`+非法记录组合未探测；其他 UTF-8 变体 codeset 假定同 "UTF-8"；
+    非 UTF 多字节 locale（如 Shift-JIS）不可本机探测；macOS（Apple grep）
+    `-P` 支持与否待测。

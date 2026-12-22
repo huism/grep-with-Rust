@@ -47,6 +47,12 @@ pub enum EngineError {
     Regcomp(c_int, String),
     /// 垫片分配句柄失败。
     OutOfMemory,
+    /// PCRE2 编译失败：pcre2 原始文案（GNU 实测：`{prog}: {原文}` rc2——
+    /// 同库同文，M4-T5 无需映射）。
+    Pcre(String),
+    /// PCRE2 运行时库加载失败（dlopen/dlsym）：参照环境恒有库，该分支
+    /// 不可差分对照（登记；文案为本方自定）。
+    PcreUnavailable(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -62,6 +68,14 @@ impl std::fmt::Display for EngineError {
                 write!(f, "invalid regular expression: {msg} (POSIX error {code})")
             }
             EngineError::OutOfMemory => write!(f, "out of memory compiling pattern"),
+            // PCRE 文案即 GNU 输出原文（同库），不再包装前缀。
+            EngineError::Pcre(msg) => write!(f, "{msg}"),
+            EngineError::PcreUnavailable(msg) => {
+                write!(
+                    f,
+                    "-P/--perl-regexp requires libpcre2-8.so.0 (PCRE2), which could not be loaded: {msg}"
+                )
+            }
         }
     }
 }
