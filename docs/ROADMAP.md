@@ -50,8 +50,8 @@ DONE 仅在该任务目标平台证据齐备时授予。
 
 | ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| M3-T1 | `-r/-R` 递归、`-d/-D`、`--include/--exclude/--exclude-from/--exclude-dir`（含对普通操作数的过滤语义——GNU 实测 --include 作用于操作数） | 高 | M1-T7 | 遍历差分 | 差分（待补） | TODO（当前明确报错 X01–X04） |
-| M3-T2 | 符号链接（显式 vs 遍历、`-r`/`-R` 差异）、环、断链、FIFO、设备、权限（非特权身份验证） | 高 | M3-T1 | 隔离临时目录用例 | cli/差分（待补） | TODO |
+| M3-T1 | `-r/-R` 递归、`-d/-D`、`--include/--exclude/--exclude-from/--exclude-dir`（含对普通操作数的过滤语义——GNU 实测 --include 作用于操作数） | 高 | M1-T7 | 遍历差分 | 差分 traversal_* 组 + src/traverse.rs 单测 | L-DONE（流式展开、`-d/-r/-R` 后者优先、basename 过滤、环检测、前缀规则细化；D14 输出流顺序同批处置；边界登记：树内字符设备需 root、多 exclude-from 失败时序） |
+| M3-T2 | 符号链接（显式 vs 遍历、`-r`/`-R` 差异）、环、断链、FIFO、设备、权限（非特权身份验证） | 高 | M3-T1 | 隔离临时目录用例 | 差分 traversal_symlinks_and_loops / dir_actions / special_entries 组 | L-DONE（非特权 uid 1000 实测：`-r` lstat 跳过、`-R` stat 跟随+粘滞、环 warning、断链/ELOOP 诊断、fifo/socket `-D` 动作、chmod 000 诊断；边界登记：树内字符设备条目需 root mknod） |
 | M3-T3 | 二进制检测（启发式范围实测、消息流 stderr、`-a -I --binary-files=` 三态、与 `-c/-l/-q/-v/-o/-n` 交互）+ 模式 LF 拆分（同批发现并处置） | 高 | M1-T2 | 差分（D12 处置） | 差分 B/W/R/S 组 + cli | L-DONE（窗口=98304 实测；消息条件=事件行；`-c` 段计数含 `-m` 达限发尾；`-I` 分模式 EOF 覆盖；边界登记：`-w/-x` 段级、管道窗口时序、GNU 版本差异） |
 | M3-T4 | `-z/--null/-Z` 平台差异（Apple `-Z`=gzip 输入语义实测） | 中 | M2-T9 | 分别断言 | 差分（M VERIFY） | TODO |
 | M3-T5 | 非 UTF-8 路径与数据字节精确化（D13 诊断名）、非法 UTF-8 夹具 | 中 | M1-T2 | 字节夹具 | cli/差分（待补） | TODO |

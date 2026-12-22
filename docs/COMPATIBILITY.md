@@ -32,6 +32,7 @@
 | D11 | Linux | 写错误/管道关闭：GNU 默认 SIGPIPE 处置（实测 `grep \| head` → 141）；Rust 运行时忽略 SIGPIPE | **已处置**：main.rs 恢复 SIGPIPE 默认处置（shell 两侧实测 PIPESTATUS=141）；stdout 写失败 → 一次性 `{prog}: write error: {strerror}` + rc2（`-s` 不抑制、`-q` 无输出仍 rc0，均实测）；stderr 写失败被忽略（rc 不变，实测）；差分 closed_pipe_sigpipe_matches / write_error_devfull_matches / stderr_write_error_does_not_change_rc | 已处置（M2-T11） |
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | **已处置**：实测模型落地（R1 窗口 98304 + R2 行级粘滞 + 段级计数 + `-I` 分模式覆盖 + 消息流），详见「二进制检测实测语义基线」；边界登记：`-w/-x` 段级、管道窗口时序（GNU 同）、GNU 版本差异 | 已处置（M3-T3） |
 | D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方当前 lossy 转换 | M3-T5 字节精确化 | M3-T5 |
+| D14 | Linux | `2>&1` 合并捕获时 stdout/stderr 顺序：GNU 保持处理顺序（stderr 无缓冲、诊断前刷新 stdout）；本方 BufWriter 延迟刷新（合并序=全部 stdout 后全部 stderr） | **已处置**：每条诊断写前刷新 stdout、写后立即刷新 stderr（diag/file_diag/bin_diag 统一）；差分 traversal_merged_stream_order 合并字节一致 | 已处置（M3-T1/T2 同批） |
 
 ## 行为矩阵
 
@@ -69,7 +70,7 @@
 | 上下文 | `-A/-B/-C`、`-NUM`、组分隔 `--`/自定义/无、重叠与相邻组合并、间隙判定 `s > last+1`、文件边界分隔 | GNU 一致 | T13,C01–C04,C17,C18,C19,context 单测 | L-DONE | VERIFY |
 | 上下文 | `-v` 围绕未选中行；`-o` 抑制上下文行发但分隔仍发；`-m` 计数单位=记录、达限后窗口发完即停、窗口内选中行作上下文（'-' 分隔）、窗口不延长 | GNU 一致 | C05–C12,context 单测 | L-DONE | VERIFY |
 | 退出码 | 选中 0/未中 1/错误 2；错误优先于命中；`-q` 命中即 0 | GNU 一致 | T02,T08,T17,I06–I08 | L-DONE | VERIFY |
-| 遍历 | `-r -R -d -D --include --exclude --exclude-from --exclude-dir`、链接/环/断链/权限 | **未实现**：明确报错 rc2（X01–X04 断言本方形态） | X01–X04 | TODO（GNU 行为已探测，M3-T1/T2） | VERIFY |
+| 遍历 | `-r -R -d -D --include --exclude --exclude-from --exclude-dir`、链接/环/断链/权限 | **已对齐**：流式展开 + `-d/-r/-R` 后者优先 + basename 过滤 + 环检测（详见「目录遍历实测语义基线」；D14 同批处置） | 差分 traversal_* 组 + traverse 单测 | L-DONE | VERIFY |
 | 二进制 | `-a -I -U --binary-files=`、检测启发式、消息流 | **已对齐**（D12 已处置）：窗口 98304 + 行级粘滞 + 段级计数 + `-I` 分模式覆盖；`-U` 遗留无效果保持 | 差分 B/W/R/S 组 + cli | L-DONE | VERIFY |
 | `-z`/`-Z`/`-U` 平台差异 | GNU `-Z`=--null；Apple `-Z`=gzip 输入；GNU `-U`=遗留 | 平台分别断言 | — | Linux 侧 DONE（`-Z`/`-U` 实测） | VERIFY（Apple `-Z` 语义待测） |
 | `-P` PCRE | 参照支持（PCRE2 10.46） | **未实现**：明确报错不降级（D2） | X03 | BLOCKED（M4-T1 依赖策略） | VERIFY（Apple 是否支持待测） |
@@ -89,7 +90,7 @@
 5. **`-q`**：首个选中行立即 exit 0；此前错误诊断已发不收回；无选中时错误→2。
 6. **`-l`**：首个选中行发名并停读该输入；**`-L`**：读完，零选中才发名。
 7. **`-b -o`**：报匹配的绝对偏移（记录起始+区间起点）；`-b` 单独时报记录起始；偏移每输入重置。
-8. **前缀**：≥2 输入或 `-H` 显示；`-h` 覆盖；`-Z` 把文件名分隔符换 NUL；`-T` 在任何前缀组件存在时于最后分隔符后加 `\t`；`-l/-L/-c` 行恒以 `\n` 结束（`-Z` 时名单后为 NUL）。
+8. **前缀**：操作数 >1 或（递归 && 存在目录操作数）时显示（H65b/H67/H79/H86 实测，遍历细化见「目录遍历实测语义基线」9）；`-H` 强制、`-h` 覆盖；`-Z` 把文件名分隔符换 NUL；`-T` 在任何前缀组件存在时于最后分隔符后加 `\t`；`-l/-L/-c` 行恒以 `\n` 结束（`-Z` 时名单后为 NUL）。
 9. **诊断**：前缀=完整 argv[0]；Usage 行=basename(argv[0])；`-s` 只抑制文件类错误；二进制消息（GNU）走 stderr 带 prog 前缀（M3 实现时对照）。
 10. **GNU 自身不一致怪癖（如实复现）**：`-d` 非法值 rc1 而 `-D` 非法值 rc2；`--color=bogus` 打印帮助 rc0；`-U` 遗留选项在 Unix 无效果。
 11. **`-w`**：最左「边界有效」搜索（`afoo foo` 命中第二个 foo）；零宽恒不中；词字符=C locale `[alnum_]`。
@@ -149,3 +150,60 @@ M3-T3 实现依据（探测脚本输出存档于会话记录）：
 12. **边界登记（未验证/假定）**：`-w`/`-x` 段级行为；`-m` 于行模式对被
     抑制行计数（Z41 假定原始计）；`-v`+上下文+二进制组合；被抑制下多组
     分隔符；其他 GNU 版本窗口假定同值；macOS（Apple grep）基线全部待测。
+## 目录遍历实测语义基线（GNU grep 3.11，2026-12-22 探测批次 H/T/G/F 约 96 点）
+
+M3-T1/T2 实现依据（探测脚本输出存档于会话记录，行为固化于差分
+traversal_* 组与 src/traverse.rs 单测）：
+
+1. **操作数展开顺序**：argv 顺序；stat 跟随符号链接（T03/T05/T06/H09/H10/
+   H11 实测）。失败 → `{操作数}: {strerror}` 诊断 + rc2；目录 → `-d/-r/-R`
+   动作；非目录 → 过滤器 + `-D` 动作。
+2. **目录操作数动作 = 后者优先**：`-d`/`-r`/`-R` 纯赋值序（H23/H91–H94
+   实测：`-d read -r` → 遍历；`--recursive --directories=read` → "Is a
+   directory" 诊断）。
+3. **`-r -R` 同用**：`-R`（跟随）优先，与顺序无关（H70/H70b 实测：跟随
+   标志粘滞，`-r` 不降级 `-R`）。
+4. **流式展开**：目录下降与文件处理交错——`-q` 可在到达不可读目录之前
+   终止且无诊断发出（H69 实测）；`-q`/`-l` 早退丢弃剩余队列。
+5. **`-r`（lstat 语义）**：符号链接/fifo/socket/设备条目静默跳过
+   （H01/H03–H05 实测）；**`-R`（stat 跟随）**：断链/ELOOP → 诊断 + rc2
+   （T02/H25 实测）；目录环 → (dev,ino) 祖先栈检测 →
+   `{path}: warning: recursive directory loop`（不影响 rc——H12；`-s` 可
+   抑制——H24）；非常规条目 → `-D` 动作（read → 交输入处理：fifo 阻塞
+   H26、socket ENXIO 诊断 H13b、设备挂起 F04——如实复现；skip → 静默
+   H13）。
+6. **过滤器按 basename 匹配**（fnmatch、大小写敏感 G09、`*` 不跨路径
+   G02/G16）：include/exclude/exclude-from 只作用于文件（目录下降不被
+   阻挡——H21/H41/G01；对显式文件操作数同样生效——G06/G07/H60/H61）；
+   exclude-dir 只作用于目录（含目录操作数——H16/G08，缺省 Read 无 `-r`
+   时亦静默跳过而非 "Is a directory" 诊断）。exclude/exclude-from 优先于
+   include（G04）。exclude-from：每行一个 glob、注释/空行是普通 glob
+   （G12）、缺失文件 → 诊断 + rc2 中止不处理操作数（G18）、无尾随换行
+   可行（G32）；行切分语义与 `-f` 一致（登记，未单独实测）。
+7. **`-D` 只作用于非常规操作数**（fifo/socket/设备）：缺省 read（打开：
+   fifo 阻塞 H26/设备挂起 F04/socket ENXIO 诊断 H13b），skip → 静默
+   （H38/F05/F06）；对常规文件（H58）与目录（H59/H62）无效。`-D` 非法值
+   → `unknown devices method` rc2（H14/H57）；`-d` 非法值 → 富消息 rc1
+   （T10b，GNU 自身不一致怪癖）。
+8. **无操作数**：递归 → 遍历 cwd（F12 实测：相对名、计数为目录操作数
+   显前缀）；非递归 → stdin；`-r -d read` 无操作数 → 后者优先 Read →
+   stdin（实测）。
+9. **前缀规则**（基线 8 细化）：show_name = 操作数 >1 ||（递归 && 存在
+   目录操作数）；「存在目录操作数」按 stat 预判（H65b/H67/H79/H86/H88
+   实测）；递归无操作数（隐式 cwd）计为目录操作数（F12）。
+10. **顺序与路径形态**：readdir 顺序保留（不排序）；"."/".." 跳过；深度
+    无限制（F09 实测 120 层）；隐藏条目包含。路径连接：单分隔符、操作数
+    尾随斜杠不重复（H27："root/" → "root/f1.txt"）；"./root" 前缀保留
+    （H28）。重复操作数处理两次（F11b 实测）。空树 `-r` → rc1 静默
+    （H77）。
+11. **边界登记（未验证/假定）**：树内字符设备条目需 root mknod 无法构建
+    （显式 `/dev/null`、`/dev/zero` 操作数已实测 F03/F04：read 打开、
+    skip 静默）；readdir 竞态条目消失静默跳过（非 GNU 实测点）；多个
+    --exclude-from 失败的诊断时序未单独实测（本方首个失败即中止）；
+    `-f -`（stdin 模式源）与遍历 stdin 操作数混用的消费顺序（登记）；
+    macOS（Apple grep）基线全部待测。
+12. **输出流顺序保持（D14 处置）**：GNU stderr 无缓冲且诊断前刷新
+    stdout——合并捕获（`2>&1`）保持处理顺序（实测：断链诊断/环警告/
+    权限诊断与匹配行交错序两侧一致）；本方 diag/file_diag/bin_diag 统一
+    「写前刷新 stdout、写后刷新 stderr」，差分 traversal_merged_stream_
+    order 以 O_APPEND 同文件合并捕获逐字节验证。

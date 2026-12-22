@@ -451,23 +451,17 @@ fn parse_error_cases() {
 
 #[test]
 fn traversal_and_pcre_are_clear_errors() {
-    // 未实现功能必须明确报错（rc2），不得静默——与参照的行为差异已登记
-    // （GNU 会执行遍历/PCRE），此处断言本方形态：rc=2 + 诊断非空。
-    let cases: [(&str, Vec<&[u8]>); 4] = [
-        ("X01", vec![b"-r", b"x"]),
-        ("X02", vec![b"-R", b"x"]),
-        ("X03", vec![b"-P", b"x"]),
-        ("X04", vec![b"--include=*.c", b"x", b"a.txt"]),
-    ];
-    for (id, args) in cases {
-        let tmp = TempDir::new(id);
-        std::fs::write(tmp.0.join("a.txt"), b"x\n").unwrap();
-        let ours = run_one(Path::new(our_binary()), &args, b"", &tmp.0);
-        assert_eq!(ours.status, "code:2", "用例 {id} 应 rc=2: {ours:?}");
-        assert!(!ours.stderr.is_empty(), "用例 {id} 应有诊断");
-        let text = String::from_utf8_lossy(&ours.stderr);
-        assert!(text.contains("not implemented"), "用例 {id}: {text}");
-    }
+    // `-P` 未实现必须明确报错（rc2），不得静默降级——GNU 会执行 PCRE，差异
+    // 已登记（M4-T1）。遍历/过滤（原 X01/X02/X04）已实现，改由差分用例
+    // （traversal_* 组）对照参照验证。此处断言本方形态：rc=2 + 诊断非空。
+    let args: Vec<&[u8]> = vec![b"-P", b"x"];
+    let tmp = TempDir::new("X03");
+    std::fs::write(tmp.0.join("a.txt"), b"x\n").unwrap();
+    let ours = run_one(Path::new(our_binary()), &args, b"", &tmp.0);
+    assert_eq!(ours.status, "code:2", "用例 X03 应 rc=2: {ours:?}");
+    assert!(!ours.stderr.is_empty(), "用例 X03 应有诊断");
+    let text = String::from_utf8_lossy(&ours.stderr);
+    assert!(text.contains("not implemented"), "用例 X03: {text}");
 }
 
 // ---------------------------------------------------------------------------
@@ -923,4 +917,798 @@ fn pattern_lf_split_cases() {
         &[],
     ); // 多 -e 各自拆分（F6-multi）
     diff_case("S09", &[b"-o", b"x\ny"], b"xa\nbx\n", &[]); // -o 拆分区间（F7-o）
+}
+
+// ---------------------------------------------------------------------------
+// M3-T1/T2：目录遍历与过滤器（GNU grep 3.11 实测模型；探测证据登记于
+// docs/COMPATIBILITY.md「目录遍历实测语义基线」：H/T/G/F 系列）。
+// 夹具树在同构临时目录中构建（项目安全边界：隔离目录 + 合成数据）；
+// 两侧程序在同一目录顺序运行 → readdir 顺序一致 → 输出可逐字节比较。
+// ---------------------------------------------------------------------------
+
+fn noop(_root: &Path) {}
+
+/// 遍历差分用例：files（相对名，自动建父目录）+ setup/teardown 闭包
+/// （符号链接/FIFO/socket/权限位/嵌套），两程序顺序运行并比较。
+/// teardown 在比较前恢复夹具（如权限位），保证 TempDir 清理成功。
+fn diff_tree(
+    id: &str,
+    args: &[&[u8]],
+    stdin: &[u8],
+    files: &[(&str, &[u8])],
+    setup: impl Fn(&Path),
+    teardown: impl Fn(&Path),
+) {
+    let tmp = TempDir::new(id);
+    for (name, content) in files {
+        let p = tmp.0.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("mkdir {name}: {e}"));
+        }
+        std::fs::write(&p, content).unwrap_or_else(|e| panic!("fixture {name}: {e}"));
+    }
+    setup(&tmp.0);
+    let arg_refs: Vec<&[u8]> = args.to_vec();
+    let ours = run_one(Path::new(our_binary()), &arg_refs, stdin, &tmp.0);
+    let refg = find_reference();
+    let theirs = run_one(&refg, &arg_refs, stdin, &tmp.0);
+    teardown(&tmp.0);
+
+    let our_out = normalize(&ours.stdout, Path::new(our_binary()));
+    let their_out = normalize(&theirs.stdout, &refg);
+    let our_err = normalize(&ours.stderr, Path::new(our_binary()));
+    let their_err = normalize(&theirs.stderr, &refg);
+
+    let ctx = format!(
+        "用例 {id}: args={:?} stdin={:?}\n参照: {:?}\n本方: {:?}",
+        args,
+        String::from_utf8_lossy(stdin),
+        theirs,
+        ours
+    );
+    assert_eq!(our_out, their_out, "stdout 差异\n{ctx}");
+    assert_eq!(our_err, their_err, "stderr 差异\n{ctx}");
+    assert_eq!(ours.status, theirs.status, "退出状态差异\n{ctx}");
+}
+
+fn symlink_at(root: &Path, link: &str, target: &str) {
+    std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+}
+
+/// FIFO 夹具（libc::mkfifo；隔离临时目录内）。
+fn mkfifo_at(root: &Path, path: &str) {
+    let c = std::ffi::CString::new(root.join(path).as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo 为纯文件系统接口调用；参数为合法 C 字符串，路径为
+    // 隔离临时目录内子路径。
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o644) };
+    assert_eq!(rc, 0, "mkfifo {path}");
+}
+
+#[test]
+fn traversal_recursive_basics() {
+    // T-01/T-07：无操作数 -r → 遍历 cwd（F12 实测：相对名、递归前缀、
+    // 隐藏条目包含、深度无限制——F09）。readdir 顺序两侧一致 → 可逐字节比。
+    let cwd_files: &[(&str, &[u8])] = &[
+        ("f1.txt", b"MATCH1\n"),
+        ("f2.txt", b"no\n"),
+        ("sub/f3.txt", b"MATCH3\n"),
+        ("sub/deep/f4.txt", b"MATCH4\n"),
+        (".hidden/f5.txt", b"MATCH5\n"),
+    ];
+    diff_tree("T-01", &[s("-r"), s("MATCH")], b"", cwd_files, noop, noop);
+    // T-02：-R 同树（无符号链接 → 与 -r 相同语义）
+    let t02: &[(&str, &[u8])] = &[("f1.txt", b"MATCH1\n"), ("sub/f3.txt", b"MATCH3\n")];
+    diff_tree("T-02", &[s("-R"), s("MATCH")], b"", t02, noop, noop);
+
+    let tree: &[(&str, &[u8])] = &[
+        ("tree/a.txt", b"MATCHa\n"),
+        ("tree/b.txt", b"no\n"),
+        ("tree/sub/c.txt", b"MATCHc\n"),
+    ];
+    // T-03：显式目录操作数（H10/T09：遍历 + 前缀 H65b）
+    diff_tree(
+        "T-03",
+        &[s("-r"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-04：-h/-H 前缀覆盖（H74/H81/H82 实测）
+    diff_tree(
+        "T-04",
+        &[s("-r"), s("-h"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-04b",
+        &[s("-r"), s("-H"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-05：-l/-L/-c 逐文件语义
+    diff_tree(
+        "T-05",
+        &[s("-rl"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-05b",
+        &[s("-rL"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-05c",
+        &[s("-rc"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-06：-q 早退（rc0 静默；无不可读目录——H69 流式语义见登记）
+    diff_tree(
+        "T-06",
+        &[s("-rq"), s("MATCH"), s("tree")],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-08：尾随斜杠操作数（H27 实测："tree/" → "tree/a.txt" 单分隔符）
+    diff_tree(
+        "T-08",
+        &[s("-r"), s("MATCH"), b"tree/"],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-09：./ 前缀保留（H28 实测）
+    diff_tree(
+        "T-09",
+        &[s("-r"), s("MATCH"), b"./tree"],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-10：argv 顺序 + 重复操作数处理两次（F11b 实测）
+    diff_tree(
+        "T-10",
+        &[s("-r"), s("MATCH"), b"tree/sub", b"tree", b"tree/sub"],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-13：空树 → rc1 静默（H77 实测）
+    diff_tree(
+        "T-13",
+        &[s("-r"), s("M"), s("emptydir")],
+        b"",
+        &[],
+        |root| {
+            std::fs::create_dir(root.join("emptydir")).unwrap();
+        },
+        noop,
+    );
+    // T-14：混合操作数（文件 + 缺失 + 目录；H88 实测：诊断 + 继续、前缀）
+    diff_tree(
+        "T-14",
+        &[s("-r"), s("MATCH"), b"tree/a.txt", b"absent", b"tree"],
+        b"",
+        tree,
+        noop,
+        noop,
+    );
+    // T-15：stdin 操作数 "-" 与目录遍历混合（argv 顺序）
+    diff_tree(
+        "T-15",
+        &[s("-r"), s("MATCH"), b"-", b"tree"],
+        b"MATCHstdin\n",
+        tree,
+        noop,
+        noop,
+    );
+    // T-12：深嵌套（F09 实测 120 层无限制；此处 40 层）
+    diff_tree(
+        "T-12",
+        &[s("-r"), s("MATCH"), s("deep")],
+        b"",
+        &[],
+        |root| {
+            let mut p = root.join("deep");
+            std::fs::create_dir(&p).unwrap();
+            for i in 0..40 {
+                p = p.join(format!("d{i}"));
+                std::fs::create_dir(&p).unwrap();
+            }
+            std::fs::write(p.join("f.txt"), b"MATCHdeep\n").unwrap();
+        },
+        noop,
+    );
+}
+
+#[test]
+fn traversal_symlinks_and_loops() {
+    let files: &[(&str, &[u8])] = &[("tree/x.txt", b"MATCHx\n"), ("tree/sub/y.txt", b"MATCHy\n")];
+    // T-20：-r 不跟随目录符号链接（H01 实测：静默跳过）；-R 跟随（T03/H70）
+    let setup_link = |root: &Path| {
+        symlink_at(root, "tree/linked", "sub");
+    };
+    diff_tree(
+        "T-20",
+        &[s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_link,
+        noop,
+    );
+    diff_tree(
+        "T-20b",
+        &[s("-R"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_link,
+        noop,
+    );
+    // T-21：断链——-R 诊断 + rc2（T02 实测）；-r 静默跳过（H01 系）
+    let setup_broken = |root: &Path| {
+        symlink_at(root, "tree/broken", "nowhere");
+    };
+    diff_tree(
+        "T-21",
+        &[s("-R"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_broken,
+        noop,
+    );
+    diff_tree(
+        "T-21b",
+        &[s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_broken,
+        noop,
+    );
+    // T-22：目录环（-R：(dev,ino) 祖先栈检测 → warning，不影响 rc——H12；
+    // -s 抑制 warning——H24；-r 不跟随 → 无 warning）
+    let setup_loop = |root: &Path| {
+        symlink_at(root, "tree/sub/up", "..");
+    };
+    diff_tree(
+        "T-22",
+        &[s("-R"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_loop,
+        noop,
+    );
+    diff_tree(
+        "T-22b",
+        &[s("-Rs"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_loop,
+        noop,
+    );
+    diff_tree(
+        "T-22c",
+        &[s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_loop,
+        noop,
+    );
+    // T-23：文件环（p→q、q→p）：-R → stat ELOOP 诊断 + rc2（H25 实测）；
+    // -r → 符号链接条目静默跳过（rc1）
+    let fl: &[(&str, &[u8])] = &[("tree/a.txt", b"MATCH\n")];
+    let setup_floop = |root: &Path| {
+        symlink_at(root, "tree/p", "q");
+        symlink_at(root, "tree/q", "p");
+    };
+    diff_tree(
+        "T-23",
+        &[s("-R"), s("M"), s("tree")],
+        b"",
+        fl,
+        setup_floop,
+        noop,
+    );
+    diff_tree(
+        "T-23b",
+        &[s("-r"), s("M"), s("tree")],
+        b"",
+        fl,
+        setup_floop,
+        noop,
+    );
+    // T-24：-r -R / -R -r → -R 跟随语义胜（H70/H70b 实测：粘滞，与顺序无关）
+    diff_tree(
+        "T-24",
+        &[s("-r"), s("-R"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_link,
+        noop,
+    );
+    diff_tree(
+        "T-24b",
+        &[s("-R"), s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_link,
+        noop,
+    );
+    // T-25：符号链接文件操作数（stat 跟随——T06/H67 实测）；断链操作数
+    // → 诊断 + rc2（T05/H11 实测）
+    let files2: &[(&str, &[u8])] = &[("tree/x.txt", b"MATCHx\n"), ("tree/z.txt", b"MATCHz\n")];
+    let setup_files = |root: &Path| {
+        symlink_at(root, "tree/xlink", "x.txt");
+        symlink_at(root, "tree/brk", "nowhere");
+    };
+    diff_tree(
+        "T-25",
+        &[s("-r"), s("MATCH"), s("tree/xlink")],
+        b"",
+        files2,
+        setup_files,
+        noop,
+    );
+    diff_tree(
+        "T-25b",
+        &[s("-R"), s("MATCH"), s("tree/brk")],
+        b"",
+        files2,
+        setup_files,
+        noop,
+    );
+    // T-26：-d skip 于符号链接目录操作数（stat 跟随 → 目录 → 静默——H09）
+    diff_tree(
+        "T-26",
+        &[s("-d"), s("skip"), s("MATCH"), s("tree/linked")],
+        b"",
+        files,
+        setup_link,
+        noop,
+    );
+}
+
+#[test]
+fn traversal_filters() {
+    let files: &[(&str, &[u8])] = &[
+        ("tree/a.c", b"MATCHa\n"),
+        ("tree/b.h", b"MATCHb\n"),
+        ("tree/src/c.c", b"MATCHc\n"),
+        ("tree/src/d.txt", b"MATCHd\n"),
+    ];
+    // T-30：--include 仅放行 *.c（G01 实测：目录下降不被阻挡 → src/c.c 在）
+    diff_tree(
+        "T-30",
+        &[s("-r"), s("--include=*.c"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-31：exclude 优先于 include（G04 实测）
+    diff_tree(
+        "T-31",
+        &[
+            s("-r"),
+            s("--include=*.c"),
+            s("--exclude=a.c"),
+            s("MATCH"),
+            s("tree"),
+        ],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-32：--exclude-dir（G05/G19 实测：glob、作用于目录条目）
+    diff_tree(
+        "T-32",
+        &[s("-r"), s("--exclude-dir=src"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-33：--exclude-from（G12 实测：注释/空行是普通 glob；G32：无尾随
+    // 换行的最后一段也是 glob）
+    let setup_ef = |root: &Path| {
+        std::fs::write(root.join("ex1"), b"*.h\n\n# comment\nsrc\n").unwrap();
+        std::fs::write(root.join("ex2"), b"d.txt").unwrap();
+    };
+    diff_tree(
+        "T-33",
+        &[
+            s("-r"),
+            s("--exclude-from=ex1"),
+            s("--exclude-from=ex2"),
+            s("MATCH"),
+            s("tree"),
+        ],
+        b"",
+        files,
+        setup_ef,
+        noop,
+    );
+    // T-34：--exclude-from 缺失 → 诊断 + rc2 中止（G18 实测：不处理操作数）
+    diff_tree(
+        "T-34",
+        &[s("-r"), s("--exclude-from=nofile"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-35：过滤器作用于显式文件操作数（G06/G07/H60/H61 实测）
+    diff_tree(
+        "T-35",
+        &[s("-r"), s("--include=*.c"), s("MATCH"), s("tree/b.h")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-35b",
+        &[s("--exclude=a.c"), s("MATCH"), s("tree/a.c")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-36：exclude-dir 作用于目录操作数（H16/G08 实测：静默跳过，含缺省
+    // Read 无 -r 时——不是 "Is a directory" 诊断）
+    diff_tree(
+        "T-36",
+        &[s("-r"), s("--exclude-dir=tree"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-36b",
+        &[s("--exclude-dir=tree"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-37：exclude/include 不作用于目录条目（H21/H41 实测：下降不被阻挡）
+    diff_tree(
+        "T-37",
+        &[s("-r"), s("--exclude=src"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-38：大小写敏感（G09 实测）
+    diff_tree(
+        "T-38",
+        &[s("-r"), s("--include=*.C"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-39：exclude-from 空文件 → 零 glob（无效果）
+    let setup_empty = |root: &Path| {
+        std::fs::write(root.join("ef"), b"").unwrap();
+    };
+    diff_tree(
+        "T-39",
+        &[s("-r"), s("--exclude-from=ef"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_empty,
+        noop,
+    );
+    // T-39b：exclude-from 无执行权限 → 诊断 + rc2（G18 同路径）
+    let setup_nx = |root: &Path| {
+        std::fs::write(root.join("efx"), b"*.h\n").unwrap();
+        std::fs::set_permissions(
+            root.join("efx"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+    };
+    let teardown_nx = |root: &Path| {
+        std::fs::set_permissions(
+            root.join("efx"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+    };
+    diff_tree(
+        "T-39b",
+        &[s("-r"), s("--exclude-from=efx"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_nx,
+        teardown_nx,
+    );
+}
+
+#[test]
+fn traversal_dir_actions() {
+    let files: &[(&str, &[u8])] = &[("tree/a.txt", b"MATCH\n")];
+    // T-40：缺省目录操作数 → "Is a directory" 诊断 + rc2（T10/H22 实测）
+    diff_tree("T-40", &[s("MATCH"), s("tree")], b"", files, noop, noop);
+    // T-41：-d skip → 静默跳过 rc1（H09/T08 实测）
+    diff_tree(
+        "T-41",
+        &[s("-d"), s("skip"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-42：-d recurse → 遍历 + 前缀（H71/H96 实测）
+    diff_tree(
+        "T-42",
+        &[s("-d"), s("recurse"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-43：directories 动作 = 后者优先（H91/H92/H93/H94 实测）
+    diff_tree(
+        "T-43",
+        &[s("-d"), s("read"), s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-43b",
+        &[
+            s("--recursive"),
+            s("--directories=read"),
+            s("MATCH"),
+            s("tree"),
+        ],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-43c",
+        &[s("-d"), s("skip"), s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-44：-D 非法值 → `unknown devices method` rc2（H14/H57 实测）
+    diff_tree(
+        "T-44",
+        &[s("-D"), s("bogus"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-45：-d 非法值 → 富消息 rc1（T10b 实测）
+    diff_tree(
+        "T-45",
+        &[s("-d"), s("bogus"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    // T-46：FIFO——操作数 -D skip → 静默（H38/F05 实测）；树内 -R -D skip →
+    // 静默（H13）；-r → 符号链接外非常规条目静默（H03）。
+    // 注意：不得出现 -R 缺省 -D read 组合（fifo 无写者打开会阻塞——如实
+    // 语义 H26，测试避免挂起）。
+    let setup_fifo = |root: &Path| {
+        mkfifo_at(root, "fifo2");
+        mkfifo_at(root, "tree/fifo");
+    };
+    diff_tree(
+        "T-46",
+        &[s("-D"), s("skip"), s("MATCH"), s("fifo2")],
+        b"",
+        files,
+        setup_fifo,
+        noop,
+    );
+    diff_tree(
+        "T-46b",
+        &[s("-R"), s("-D"), s("skip"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_fifo,
+        noop,
+    );
+    diff_tree(
+        "T-46c",
+        &[s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_fifo,
+        noop,
+    );
+    // T-47：-D 不作用于常规文件操作数（H58）/目录遍历（H59/H62 登记：
+    // -D skip + -r 树 → 常规文件仍处理）
+    diff_tree(
+        "T-47",
+        &[s("-D"), s("skip"), s("MATCH"), s("tree/a.txt")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+    diff_tree(
+        "T-47b",
+        &[s("-D"), s("skip"), s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        noop,
+        noop,
+    );
+}
+
+#[test]
+fn traversal_special_entries_and_permissions() {
+    let files: &[(&str, &[u8])] = &[
+        ("tree/a.txt", b"MATCHa\n"),
+        ("tree/noperm/inside.txt", b"MATCHi\n"),
+    ];
+    // T-50：socket 树内条目——-R -D skip → 静默（H13 系）；-R 缺省 -D read
+    // → 打开 ENXIO 诊断 + rc2（H13b 实测）。socket 文件在 bind 后保留。
+    let setup_sock = |root: &Path| {
+        let l = std::os::unix::net::UnixListener::bind(root.join("tree/sock")).unwrap();
+        drop(l);
+    };
+    let teardown_sock = |root: &Path| {
+        let _ = std::fs::remove_file(root.join("tree/sock"));
+    };
+    diff_tree(
+        "T-50",
+        &[s("-R"), s("-D"), s("skip"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_sock,
+        teardown_sock,
+    );
+    diff_tree(
+        "T-51",
+        &[s("-R"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_sock,
+        teardown_sock,
+    );
+    // T-52：不可读目录（chmod 000）→ 诊断 + rc2 + 继续处理其余（F01/H52
+    // 实测）；T-53：-s 抑制诊断（错误状态贡献以参照为准——差分化验证）。
+    let setup_perm = |root: &Path| {
+        std::fs::set_permissions(
+            root.join("tree/noperm"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+    };
+    let teardown_perm = |root: &Path| {
+        std::fs::set_permissions(
+            root.join("tree/noperm"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+    };
+    diff_tree(
+        "T-52",
+        &[s("-r"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_perm,
+        teardown_perm,
+    );
+    diff_tree(
+        "T-53",
+        &[s("-rs"), s("MATCH"), s("tree")],
+        b"",
+        files,
+        setup_perm,
+        teardown_perm,
+    );
+}
+
+/// 合并流捕获（D14 处置验证）：stdout/stderr 指向同一文件（两个 O_APPEND
+/// 句柄——write 系统调用顺序追加，保留处理顺序），返回合并字节。
+/// GNU 实测模型：诊断前刷新 stdout、stderr 无缓冲 → `2>&1` 合并序 =
+/// 处理顺序（探测登记于 COMPATIBILITY「输出流顺序保持」）。
+fn run_merged(prog: &Path, args: &[&[u8]], cwd: &Path, log: &Path) -> Vec<u8> {
+    let f1 = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap_or_else(|e| panic!("open log {log:?}: {e}"));
+    let f2 = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap_or_else(|e| panic!("open log {log:?}: {e}"));
+    let mut child = Command::new(prog)
+        .args(args.iter().map(|a| OsStr::from_bytes(a)))
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(f1))
+        .stderr(Stdio::from(f2))
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {prog:?}: {e}"));
+    let _ = child.wait();
+    std::fs::read(log).unwrap_or_else(|e| panic!("read log {log:?}: {e}"))
+}
+
+#[test]
+fn traversal_merged_stream_order() {
+    // D14：遍历诊断与匹配行在合并捕获（2>&1 语义）中的顺序必须与参照一致
+    // ——诊断前刷新 stdout（GNU 保序模型）。场景：-R 树含断链（诊断）、
+    // 目录环（warning）、不可读目录（诊断）与匹配行交错。
+    let files: &[(&str, &[u8])] = &[
+        ("tree/a.txt", b"MATCHa\n"),
+        ("tree/sub/y.txt", b"MATCHy\n"),
+        ("tree/noperm/z.txt", b"MATCHz\n"),
+    ];
+    let setup = |root: &Path| {
+        symlink_at(root, "tree/broken", "nowhere");
+        symlink_at(root, "tree/sub/up", "..");
+        std::fs::set_permissions(
+            root.join("tree/noperm"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+    };
+    let teardown = |root: &Path| {
+        std::fs::set_permissions(
+            root.join("tree/noperm"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+    };
+    let tmp = TempDir::new("M14");
+    for (name, content) in files {
+        let p = tmp.0.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, content).unwrap();
+    }
+    setup(&tmp.0);
+    let args: Vec<&[u8]> = vec![s("-R"), s("MATCH"), s("tree")];
+    let log_ours = tmp.0.join("log-ours");
+    let log_ref = tmp.0.join("log-ref");
+    let ours = run_merged(Path::new(our_binary()), &args, &tmp.0, &log_ours);
+    let refg = find_reference();
+    let theirs = run_merged(&refg, &args, &tmp.0, &log_ref);
+    teardown(&tmp.0);
+
+    let our_n = normalize(&ours, Path::new(our_binary()));
+    let their_n = normalize(&theirs, &refg);
+    let ctx = format!("参照: {:?}\n本方: {:?}", theirs, ours);
+    assert_eq!(our_n, their_n, "合并流顺序差异\n{ctx}");
 }

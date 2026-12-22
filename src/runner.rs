@@ -9,9 +9,12 @@
 //! - 状态聚合：任何错误 → 2；否则任何选中 → 0；否则 1（-q 提前退出除外）。
 //! - 前缀/分隔符/`-T`/`-Z` 规则在 format 层（实测登记）。
 //!
+//! 遍历/过滤（M3-T1/T2 已实现，GNU 3.11 实测模型，详见 `traverse.rs` 与
+//! docs/COMPATIBILITY.md「目录遍历实测语义基线」）：操作数流式展开、
+//! -r/-R 符号链接语义、目录环检测、include/exclude/exclude-from/exclude-dir
+//! basename 过滤、-d/-D 动作。
+//!
 //! 批次 B 已知限制（明确报错或登记，不静默）：
-//! - 遍历/过滤（-r -R -d recurse --include --exclude --exclude-from --exclude-dir）
-//!   未实现 → 明确报错（M3-T1）。
 //! - `-P` 未实现 → 明确报错，绝不静默降级（M4-T1）。
 //!
 //! 二进制检测（M3-T3 已实现，GNU 3.11 实测模型，详见 `binary.rs` 与
@@ -33,14 +36,9 @@ use crate::context::{Action as CtxAction, ContextEngine};
 use crate::engine::{self, Kind, Match, Matcher};
 use crate::format::{self, Prefix};
 use crate::input::{RecordMeta, RecordReader, Separator};
-use std::ffi::OsString;
+use crate::traverse::{Ctx as TraverseCtx, Filters, InputSpec, Traversal};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-
-enum InputSpec {
-    Stdin,
-    File(OsString),
-}
 
 #[derive(Default)]
 struct Status {
@@ -79,42 +77,42 @@ fn search(
     s: &Settings,
     prog: &str,
     mut stdin: impl Read,
-    out: &mut impl Write,
-    err: &mut impl Write,
+    mut out: &mut impl Write,
+    mut err: &mut impl Write,
 ) -> i32 {
     // 0. `-m0` 短路（实测：解析后 rc1，无 I/O、无诊断、不编译模式）
     if s.max_count == Some(0) {
         return 1;
     }
-    // 1. 遍历/过滤未实现 → 明确报错
-    if s.recursive.is_some()
-        || s.directories == DirAction::Recurse
-        || !s.includes.is_empty()
-        || !s.excludes.is_empty()
-        || !s.exclude_dirs.is_empty()
-        || !s.exclude_from.is_empty()
-    {
-        diag(
-            err,
-            prog,
-            "traversal and filter options are not implemented yet (roadmap M3-T1)",
-        );
-        return 2;
-    }
-    // 2. `-P` 未实现 → 明确报错，绝不静默降级
+    // 1. `-P` 未实现 → 明确报错，绝不静默降级
     if s.kind == ArgKind::Pcre {
         diag(
+            out,
             err,
             prog,
             "-P/--perl-regexp is not implemented in this build (roadmap M4-T1); refusing to silently downgrade to -E",
         );
         return 2;
     }
-    // 3. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）
-    let patterns = match resolve_patterns(s, prog, &mut stdin, err) {
+    // 2. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）
+    let patterns = match resolve_patterns(s, prog, out, &mut stdin, err) {
         Ok(p) => p,
         Err(code) => return code,
     };
+    // 3. --exclude-from 文件读取（GNU 实测 G18：缺失文件 → 诊断 + rc2 中止，
+    //    不处理任何操作数；行语义与 -f 文件切分一致——登记，未单独实测）。
+    let mut exclude_globs: Vec<Vec<u8>> = Vec::new();
+    for path in &s.exclude_from {
+        match std::fs::read(path) {
+            Ok(data) => exclude_globs.extend(split_patterns(&data)),
+            Err(e) => {
+                if !s.suppress_messages {
+                    file_diag(out, err, prog, path.as_bytes(), &os_strerror(&e));
+                }
+                return 2;
+            }
+        }
+    }
     // 4. 编译（ERE 前导 `*` 归一化 + 警告；差异 D7 处置）
     let kind = match s.kind {
         ArgKind::Bre => Kind::Bre,
@@ -122,30 +120,35 @@ fn search(
         ArgKind::Fixed => Kind::Fixed,
         ArgKind::Pcre => unreachable!(),
     };
-    let normalized = normalize_patterns(kind, &patterns, prog, err);
+    let normalized = normalize_patterns(kind, &patterns, prog, out, err);
     let matcher = match engine::compile(kind, &normalized, s.ignore_case) {
         Ok(m) => m,
         Err(e) => {
-            diag(err, prog, &e.to_string());
+            diag(out, err, prog, &e.to_string());
             return 2;
         }
     };
-    // 5. 输入列表与文件名前缀规则（实测：≥2 输入显示前缀；-H/-h 覆盖）
-    let inputs: Vec<InputSpec> = if s.files.is_empty() {
-        vec![InputSpec::Stdin]
-    } else {
-        s.files
-            .iter()
-            .map(|f| {
-                if f.as_bytes() == b"-" {
-                    InputSpec::Stdin
-                } else {
-                    InputSpec::File(f.clone())
-                }
-            })
-            .collect()
+    // 5. 文件名前缀规则（GNU 实测 H65b/H67/H79/H86）：
+    //    show_name = 操作数 > 1 || （递归 && 存在目录操作数）；-h/-H 覆盖。
+    //    「存在目录操作数」用 stat 预判（静默：错误诊断仍在展开时点发出，
+    //    H69 流式语义）；递归无操作数 → 隐式 cwd 操作数（F12 实测）。
+    let dirs_recurse = s.directories == DirAction::Recurse;
+    let implicit_cwd = s.files.is_empty() && dirs_recurse;
+    let any_dir_operand = implicit_cwd
+        || s.files.iter().any(|f| {
+            f.as_bytes() != b"-" && std::fs::metadata(f).map(|m| m.is_dir()).unwrap_or(false)
+        });
+    let show_name = s
+        .with_filename
+        .unwrap_or(s.files.len() > 1 || (dirs_recurse && any_dir_operand));
+    // 输入展开：流式遍历队列（traverse.rs；诊断/下降与文件产出交错）
+    let filters = Filters {
+        includes: s.includes.clone(),
+        excludes: s.excludes.clone(),
+        exclude_dirs: s.exclude_dirs.clone(),
+        exclude_from: exclude_globs,
     };
-    let show_name = s.with_filename.unwrap_or(inputs.len() >= 2);
+    let mut traversal = Traversal::new(s, filters);
     // 6. 模式优先级（实测：-q > -l/-L > -c > 行模式）
     let mode = if s.quiet {
         Mode::Quiet
@@ -182,44 +185,38 @@ fn search(
     // 要求标签在宏定义处可见）。语义（GNU 实测）：stdout 写错误 → 一次性
     // `{prog}: write error: {strerror}` 诊断 + 停止全部处理 + rc2；SIGPIPE
     // （关闭管道）已在 main.rs 恢复默认处置，进程直接以信号 13 终止，不经此路径。
-    'inputs: for input in &inputs {
-        let name = input_name(input, s);
-        // 打开输入
+    'inputs: loop {
+        // 流式展开（traverse.rs）：ctx 为每次调用的临时借用（诊断/错误标志），
+        // 借用结束后主体可自由使用 err/st（H69 实测：-q 可在到达不可读目录
+        // 之前终止且无诊断发出）。
+        let input = {
+            let mut ctx = TraverseCtx {
+                out: &mut out,
+                err: &mut err,
+                prog,
+                suppress: s.suppress_messages,
+                error: &mut st.error,
+            };
+            match traversal.next(&mut ctx) {
+                Some(i) => i,
+                None => break 'inputs,
+            }
+        };
+        let name = input_name(&input, s);
+        // 打开输入（目录/非常规条目的动作判定已在 traverse 展开层完成；
+        // 此处仅常规打开，竞态/权限错误走同一诊断路径）
         let mut reader: Box<dyn Read> = match input {
             InputSpec::Stdin => Box::new(&mut stdin),
-            InputSpec::File(path) => {
-                // 目录判定（实测：缺省报 "Is a directory" rc2；-d skip 静默跳过）
-                match std::fs::metadata(path) {
-                    Ok(md) if md.is_dir() => {
-                        if s.directories == DirAction::Skip {
-                            continue 'inputs;
-                        }
-                        if !s.suppress_messages {
-                            file_diag(err, prog, &name, "Is a directory");
-                        }
-                        st.error = true;
-                        continue 'inputs;
+            InputSpec::File(path) => match std::fs::File::open(&path) {
+                Ok(f) => Box::new(f),
+                Err(e) => {
+                    if !s.suppress_messages {
+                        file_diag(out, err, prog, &name, &os_strerror(&e));
                     }
-                    Ok(_) => {}
-                    Err(e) => {
-                        if !s.suppress_messages {
-                            file_diag(err, prog, &name, &os_strerror(&e));
-                        }
-                        st.error = true;
-                        continue 'inputs;
-                    }
+                    st.error = true;
+                    continue 'inputs;
                 }
-                match std::fs::File::open(path) {
-                    Ok(f) => Box::new(f),
-                    Err(e) => {
-                        if !s.suppress_messages {
-                            file_diag(err, prog, &name, &os_strerror(&e));
-                        }
-                        st.error = true;
-                        continue 'inputs;
-                    }
-                }
-            }
+            },
         };
         // 二进制检测状态（每输入独立，X9 实测）
         let mut window_binary = false; // R1 窗口（预扫描）
@@ -252,6 +249,7 @@ fn search(
                     // 预扫描读失败 = 输入读错误（GNU：同一诊断路径）
                     if !s.suppress_messages {
                         file_diag(
+                            out,
                             err,
                             prog,
                             &name,
@@ -292,7 +290,12 @@ fn search(
                     if let Err(werr) = $e {
                         if !write_diag_done {
                             write_diag_done = true;
-                            diag(err, prog, &format!("write error: {}", os_strerror(&werr)));
+                            diag(
+                                out,
+                                err,
+                                prog,
+                                &format!("write error: {}", os_strerror(&werr)),
+                            );
                         }
                         write_failed = true;
                         break 'records;
@@ -322,7 +325,7 @@ fn search(
                     {
                         bin_msg = true;
                         st.selected = true;
-                        bin_diag(err, prog, &name);
+                        bin_diag(out, err, prog, &name);
                     }
                     // -I：标志起本行无任何贡献（Quiet/List 不早退、Count 跳过、
                     // Lines 延后判定）
@@ -598,6 +601,7 @@ fn search(
                     // GNU 风格：strerror 文本（如 "Input/output error"）
                     if !s.suppress_messages {
                         file_diag(
+                            out,
                             err,
                             prog,
                             &name,
@@ -621,7 +625,7 @@ fn search(
     // + rc2；stderr 失败被忽略——实测 stderr→/dev/full 时 rc 不变）。
     if let Err(e) = out.flush() {
         if !write_diag_done {
-            diag(err, prog, &format!("write error: {}", os_strerror(&e)));
+            diag(out, err, prog, &format!("write error: {}", os_strerror(&e)));
         }
         return 2;
     }
@@ -641,6 +645,7 @@ fn search(
 fn resolve_patterns(
     s: &Settings,
     prog: &str,
+    out: &mut impl Write,
     stdin: &mut impl Read,
     err: &mut impl Write,
 ) -> Result<Vec<Vec<u8>>, i32> {
@@ -653,7 +658,7 @@ fn resolve_patterns(
                 let data: Vec<u8> = if path.as_bytes() == b"-" {
                     let mut buf = Vec::new();
                     if stdin.read_to_end(&mut buf).is_err() {
-                        diag(err, prog, "read error on pattern source stdin");
+                        diag(out, err, prog, "read error on pattern source stdin");
                         return Err(2);
                     }
                     buf
@@ -662,7 +667,7 @@ fn resolve_patterns(
                         Ok(d) => d,
                         Err(e) => {
                             if !s.suppress_messages {
-                                file_diag(err, prog, path.as_bytes(), &os_strerror(&e));
+                                file_diag(out, err, prog, path.as_bytes(), &os_strerror(&e));
                             }
                             return Err(2);
                         }
@@ -701,20 +706,21 @@ fn normalize_patterns(
     kind: Kind,
     pats: &[Vec<u8>],
     prog: &str,
+    out: &mut impl Write,
     err: &mut impl Write,
 ) -> Vec<Vec<u8>> {
     if kind != Kind::Ere {
         return pats.to_vec();
     }
-    let mut out = Vec::with_capacity(pats.len());
+    let mut result = Vec::with_capacity(pats.len());
     for p in pats {
         let (np, stars) = engine::normalize_ere_leading_stars(p);
         for _ in 0..stars {
-            let _ = writeln!(err, "{prog}: warning: * at start of expression");
+            diag(out, err, prog, "warning: * at start of expression");
         }
-        out.push(np.to_vec());
+        result.push(np.to_vec());
     }
-    out
+    result
 }
 
 fn input_name(input: &InputSpec, s: &Settings) -> Vec<u8> {
@@ -727,29 +733,50 @@ fn input_name(input: &InputSpec, s: &Settings) -> Vec<u8> {
     }
 }
 
-fn diag(err: &mut impl Write, prog: &str, msg: &str) {
+/// 诊断写入（顺序保持，GNU 实测 D14 处置）：写 stderr 前先刷新 stdout、
+/// 写后立即刷新 stderr——`2>&1` 合并捕获时保持处理顺序（GNU stderr 无缓冲、
+/// 诊断前保序；合并序探测登记于 COMPATIBILITY）。写失败一律忽略
+/// （M2-T11 实测：stderr 失败不影响 rc）。
+fn diag(out: &mut (impl Write + ?Sized), err: &mut (impl Write + ?Sized), prog: &str, msg: &str) {
+    let _ = out.flush();
     let _ = writeln!(err, "{prog}: {msg}");
+    let _ = err.flush();
 }
 
-fn file_diag(err: &mut impl Write, prog: &str, name: &[u8], msg: &str) {
+pub(crate) fn file_diag(
+    out: &mut (impl Write + ?Sized),
+    err: &mut (impl Write + ?Sized),
+    prog: &str,
+    name: &[u8],
+    msg: &str,
+) {
     // GNU 输出原始字节名；非 UTF-8 名的字节精确输出在 M3-T5 处理（当前 lossy）。
+    let _ = out.flush();
     let _ = writeln!(err, "{prog}: {}: {msg}", String::from_utf8_lossy(name));
+    let _ = err.flush();
 }
 
 /// 二进制消息（GNU 实测）：`{prog}: {name}: binary file matches` → stderr。
 /// `-s` 不抑制（P39/F-s 实测）；name 用 input_name（stdin 为 --label 或
 /// "(standard input)"；文件为真实路径——--label 不影响文件消息，P43/F-label
 /// 实测）。非 UTF-8 名 lossy（D13 同登记，M3-T5 字节精确化）。
-fn bin_diag(err: &mut impl Write, prog: &str, name: &[u8]) {
+fn bin_diag(
+    out: &mut (impl Write + ?Sized),
+    err: &mut (impl Write + ?Sized),
+    prog: &str,
+    name: &[u8],
+) {
+    let _ = out.flush();
     let _ = writeln!(
         err,
         "{prog}: {}: binary file matches",
         String::from_utf8_lossy(name)
     );
+    let _ = err.flush();
 }
 
 /// io::Error → GNU 风格 strerror 文案（无 "(os error N)" 后缀）。
-fn os_strerror(e: &std::io::Error) -> String {
+pub(crate) fn os_strerror(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(code) => {
             // SAFETY: libc::strerror 返回指向静态/线程局部文案的指针，
@@ -1099,10 +1126,45 @@ mod tests {
     }
 
     #[test]
-    fn traversal_options_error() {
-        let (_, err, code) = grep_str(&["-r", "x"], b"x\n");
-        assert_eq!(code, 2);
-        assert!(String::from_utf8_lossy(&err).contains("not implemented"));
+    fn traversal_recursive_tree() {
+        // M3-T1：-r 流式遍历（隔离临时目录——项目安全边界：不遍历真实目录）。
+        // 输出顺序 = readdir 顺序（非确定），断言排序后的行集合。
+        let dir = std::env::temp_dir().join("grep_rs_runner_r_tests");
+        let _ = std::fs::create_dir_all(dir.join("sub"));
+        std::fs::write(dir.join("a.txt"), b"hit\n").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"miss\nhit\n").unwrap();
+        std::fs::write(dir.join("sub/c.txt"), b"miss\n").unwrap();
+        let dir_s = dir.to_str().unwrap().to_string();
+        let sorted = |args: &[&str]| {
+            let s = parse_args(args);
+            let (out, err, code) = run_str(&s, b"");
+            let mut lines: Vec<Vec<u8>> = out
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| l.to_vec())
+                .collect();
+            lines.sort();
+            (lines, err, code)
+        };
+        let (lines, err, code) = sorted(&["-r", "hit", &dir_s]);
+        let mut expect: Vec<Vec<u8>> = vec![
+            format!("{dir_s}/a.txt:hit").into_bytes(),
+            format!("{dir_s}/sub/b.txt:hit").into_bytes(),
+        ];
+        expect.sort();
+        assert_eq!(lines, expect);
+        assert!(err.is_empty());
+        assert_eq!(code, 0);
+        // -h 覆盖前缀（H74 实测）
+        let (lines, _, code) = sorted(&["-r", "-h", "hit", &dir_s]);
+        let expect_nh: Vec<Vec<u8>> = vec![b"hit".to_vec(), b"hit".to_vec()];
+        assert_eq!(lines, expect_nh);
+        assert_eq!(code, 0);
+        // --include 过滤（basename，G06 实测）：仅 a.txt
+        let (lines, _, code) = sorted(&["-r", "--include=a.txt", "hit", &dir_s]);
+        assert_eq!(lines, vec![format!("{dir_s}/a.txt:hit").into_bytes()]);
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

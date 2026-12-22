@@ -17,3 +17,7 @@ libc = "0.2"
 [build-dependencies]
 # 仅用于编译 native/posix.c 垫片（regex_t 布局不透明，见该文件注释）。
 cc = "1"
+
+[dev-dependencies]
+# 集成测试用 libc::mkfifo 构建 FIFO 夹具（隔离临时目录，遵守安全边界）。
+libc = "0.2"

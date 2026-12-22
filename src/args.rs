@@ -471,7 +471,9 @@ fn parse_short_cluster(
                 j += 1;
             }
             b'r' => {
-                s.recursive = Some(false);
+                // GNU 实测（H70/H70b）：`-r -R` 与 `-R -r` 均按 -R（跟随）语义——
+                // 跟随标志粘滞：-r 不降级已有的 Some(true)。
+                s.recursive.get_or_insert(false);
                 s.directories = DirAction::Recurse;
                 j += 1;
             }
@@ -645,7 +647,8 @@ fn parse_long(
             s.devices = parse_device_action(&value.unwrap())?;
         }
         "recursive" => {
-            s.recursive = Some(false);
+            // 同短选项 -r：跟随标志粘滞（H70b 实测）
+            s.recursive.get_or_insert(false);
             s.directories = DirAction::Recurse;
         }
         "dereference-recursive" => {
@@ -935,6 +938,53 @@ mod tests {
             p(&["-d", "skip", "x"]).unwrap().directories,
             DirAction::Skip
         );
+    }
+
+    #[test]
+    fn recursive_follow_and_dir_precedence() {
+        // GNU 实测 H70/H70b：-R 跟随标志粘滞（-r 不降级 Some(true)，与顺序无关）
+        assert_eq!(p(&["-r", "x"]).unwrap().recursive, Some(false));
+        assert_eq!(p(&["-R", "x"]).unwrap().recursive, Some(true));
+        assert_eq!(p(&["-r", "-R", "x"]).unwrap().recursive, Some(true));
+        assert_eq!(p(&["-R", "-r", "x"]).unwrap().recursive, Some(true));
+        assert_eq!(
+            p(&["--recursive", "--dereference-recursive", "x"])
+                .unwrap()
+                .recursive,
+            Some(true)
+        );
+        assert_eq!(
+            p(&["--dereference-recursive", "--recursive", "x"])
+                .unwrap()
+                .recursive,
+            Some(true)
+        );
+        // GNU 实测 H23/H91–H94：directories 动作 = -d/-r/-R 后者优先（纯赋值序）
+        assert_eq!(
+            p(&["-r", "-d", "read", "x"]).unwrap().directories,
+            DirAction::Read
+        );
+        assert_eq!(
+            p(&["-d", "read", "-r", "x"]).unwrap().directories,
+            DirAction::Recurse
+        );
+        assert_eq!(
+            p(&["-d", "skip", "-r", "x"]).unwrap().directories,
+            DirAction::Recurse
+        );
+        assert_eq!(
+            p(&["--recursive", "--directories=read", "x"])
+                .unwrap()
+                .directories,
+            DirAction::Read
+        );
+        assert_eq!(
+            p(&["--directories=read", "--recursive", "x"])
+                .unwrap()
+                .directories,
+            DirAction::Recurse
+        );
+        assert_eq!(p(&["-d", "recurse", "x"]).unwrap().recursive, None);
     }
 
     #[test]
