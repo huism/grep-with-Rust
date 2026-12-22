@@ -13,14 +13,22 @@
 //! - 遍历/过滤（-r -R -d recurse --include --exclude --exclude-from --exclude-dir）
 //!   未实现 → 明确报错（M3-T1）。
 //! - `-P` 未实现 → 明确报错，绝不静默降级（M4-T1）。
-//! - 二进制检测未实现（M3-T3）：NUL 按普通字节处理（现状被 CLI 测试固定）。
+//!
+//! 二进制检测（M3-T3 已实现，GNU 3.11 实测模型，详见 `binary.rs` 与
+//! docs/COMPATIBILITY.md「二进制检测实测语义基线」）：
+//! - R1 窗口：首读（≤98304 字节）含 NUL → 全文件二进制（追溯抑制）；
+//! - R2 行级粘滞：窗口干净后含 NUL 的行 → 标志自该行起，选中行抑制；
+//! - 消息：`{prog}: {name}: binary file matches` → stderr，一次性，`-s` 不抑制；
+//! - `-c` 缺省按 NUL 拆分「段」计数（`-a` 按行）；`-I` 二进制 → 按无命中；
+//! - `-z`/`-a` 禁用检测。
 //!
 //! 写错误/SIGPIPE（M2-T11，GNU 3.11 实测）：
 //! - stdout 写失败（如 /dev/full）→ 一次性 `{prog}: write error: {strerror}` 诊断 + rc2；
 //! - stderr 写失败被忽略（实测 stderr→/dev/full 时 rc 不变）；
 //! - 关闭的管道（SIGPIPE）：main.rs 恢复默认处置 → 进程以信号 13 终止（shell 141）。
 
-use crate::args::{DirAction, Kind as ArgKind, ListMode, PatternSource, Settings};
+use crate::args::{BinaryFiles, DirAction, Kind as ArgKind, ListMode, PatternSource, Settings};
+use crate::binary;
 use crate::context::{Action as CtxAction, ContextEngine};
 use crate::engine::{self, Kind, Match, Matcher};
 use crate::format::{self, Prefix};
@@ -152,6 +160,18 @@ fn search(
             context: s.before + s.after > 0,
         }
     };
+    // 检测启用条件（实测模型，详见 binary.rs / COMPATIBILITY「二进制检测」）：
+    // - -z：记录以 NUL 分隔 → 恒不含 NUL → 检测无意义（P45/Z71 实测：无消息）。
+    // - -a/--binary-files=text：禁用检测。
+    // - 缺省 binary：仅行模式（含上下文）需要（Count/Quiet/List 行为与检测
+    //   无关：P27/P30/P28/C-L-bin2 实测）。
+    // - -I：所有模式都需要（二进制 → 按无命中处理）。
+    let detect = !s.null_data
+        && match s.binary_files {
+            BinaryFiles::Text => false,
+            BinaryFiles::Binary => matches!(mode, Mode::Lines { .. }),
+            BinaryFiles::WithoutMatch => true,
+        };
     // 7. 主循环
     let mut st = Status::default();
     // 上下文模式的全局标志：此前任何输入发过上下文行（文件边界分隔，实测）
@@ -165,7 +185,7 @@ fn search(
     'inputs: for input in &inputs {
         let name = input_name(input, s);
         // 打开输入
-        let reader: Box<dyn Read> = match input {
+        let mut reader: Box<dyn Read> = match input {
             InputSpec::Stdin => Box::new(&mut stdin),
             InputSpec::File(path) => {
                 // 目录判定（实测：缺省报 "Is a directory" rc2；-d skip 静默跳过）
@@ -201,6 +221,48 @@ fn search(
                 }
             }
         };
+        // 二进制检测状态（每输入独立，X9 实测）
+        let mut window_binary = false; // R1 窗口（预扫描）
+        let mut bin_flag = false; // R2 行级粘滞标志
+        let mut bin_msg = false; // 消息已发（每文件一次）
+        let mut file_sel = false; // -I 行模式：延后判定选中贡献
+        // R1 窗口预扫描（检测启用时）：单读语义如实复现 GNU 短读行为——
+        // 文件通常读满窗口；管道为读取时刻已可用字节（时序相关，GNU 同样，
+        // Z92 实测登记）。-I + 窗口二进制 → 跳过整个文件（Z84/Z15/Z64 实测：
+        // 无任何贡献）。
+        if detect {
+            let mut buf = vec![0u8; binary::WINDOW];
+            let prescan = reader.read(&mut buf);
+            match prescan {
+                Ok(0) => {}
+                Ok(n) => {
+                    window_binary = buf[..n].contains(&0);
+                    if window_binary && s.binary_files == BinaryFiles::WithoutMatch {
+                        reader = Box::new(std::io::empty());
+                    } else {
+                        let front = buf[..n].to_vec();
+                        reader = Box::new(binary::PeekStream {
+                            front,
+                            pos: 0,
+                            rest: reader,
+                        });
+                    }
+                }
+                Err(e) => {
+                    // 预扫描读失败 = 输入读错误（GNU：同一诊断路径）
+                    if !s.suppress_messages {
+                        file_diag(
+                            err,
+                            prog,
+                            &name,
+                            &format!("read error: {}", os_strerror(&e)),
+                        );
+                    }
+                    st.error = true;
+                    continue 'inputs;
+                }
+            }
+        }
         let sep = if s.null_data {
             Separator::Nul
         } else {
@@ -239,15 +301,37 @@ fn search(
             }
             match rr.read_record(&mut rec, &mut meta) {
                 Ok(true) => {
-                    let (sel, spans) = evaluate(&matcher, &rec, &mut scratch, s);
-                    if sel {
-                        st.selected = true;
-                        count += 1;
+                    // R2 行级粘滞（GNU 实测 X14/Z24/Z48）：检测启用时含 NUL 的
+                    // 行 → 标志自该行起生效（标志行自身的选中也被抑制）。
+                    if detect && !bin_flag && rec.contains(&0) {
+                        bin_flag = true;
                     }
+                    let (matched, sel, spans) = evaluate(&matcher, &rec, &mut scratch, s);
+                    // 抑制判定（实测模型见 COMPATIBILITY「二进制检测」）：
+                    // detect 启用且（窗口二进制或标志已置）→ 本行选中不发出。
+                    let supp = detect && (window_binary || bin_flag);
+                    // 二进制消息（仅缺省 binary + 行模式；-I/-a/-z/-c/-q/-l/-L
+                    // 无消息）：窗口/标志后首个「事件行」（matched || sel——
+                    // -v 下任何行皆事件行，Z86/Z24 实测）→ 一次性 stderr 消息
+                    // + 选中状态（rc0）。-s 不抑制（P39 实测）。
+                    if s.binary_files == BinaryFiles::Binary
+                        && matches!(mode, Mode::Lines { .. })
+                        && supp
+                        && (matched || sel)
+                        && !bin_msg
+                    {
+                        bin_msg = true;
+                        st.selected = true;
+                        bin_diag(err, prog, &name);
+                    }
+                    // -I：标志起本行无任何贡献（Quiet/List 不早退、Count 跳过、
+                    // Lines 延后判定）
+                    let i_gate = s.binary_files == BinaryFiles::WithoutMatch && supp;
                     match mode {
                         Mode::Quiet => {
-                            if sel {
-                                // 实测：命中即退出 0，不再处理后续输入
+                            // 实测：命中即退出 0，不再处理后续输入；
+                            // -I：被抑制行不算选中（Z56/Z65 实测）。
+                            if sel && !i_gate {
                                 let _ = out.flush();
                                 let _ = err.flush();
                                 return 0;
@@ -255,8 +339,13 @@ fn search(
                         }
                         Mode::List { without } => {
                             // 实测：首个选中行即决定该文件的列出结果；
-                            // -l 发名并停读，-L 直接停读（零选中才发名）
-                            if sel {
+                            // -l 发名并停读，-L 读到尾（零选中才发名）。
+                            // 缺省：原始选中（含被抑制行，Z67 实测）；
+                            // -I：仅未抑制（Z52/Z53/Z63 实测）。
+                            if sel && !i_gate {
+                                // count 不增：选中即早停/早退，EOF 尾巴（-L 零
+                                // 选中发名）仅在无选中时到达，count 恒 0。
+                                st.selected = true;
                                 if !without {
                                     emit_try!(format::emit_list_name(out, &name, s.null_separator));
                                 }
@@ -264,8 +353,62 @@ fn search(
                             }
                         }
                         Mode::Count => {
-                            if let Some(mc) = s.max_count {
-                                if count >= mc {
+                            // 实测（Z1/Z11/Z21-23/Z49/Z72 等）：缺省 binary 按
+                            // 行内 NUL 拆分的「段」计数（段级正则语义：^ 锚定段
+                            // 首，F1-^A 实测；-w/-x 段级行为登记未验证）；
+                            // -a 按行计数（Z12/Z18 实测）；-z 记录恒不含 NUL
+                            // → 段 ≡ 记录。缺省模式计数不受抑制影响（Z27c/
+                            // Z49/Z50b 实测）；-I 标志起段不计 + EOF 清零
+                            // （Z27/Z32/Z51 实测）。
+                            if s.binary_files == BinaryFiles::Text {
+                                if sel {
+                                    st.selected = true;
+                                    count += 1;
+                                    if let Some(mc) = s.max_count {
+                                        if count >= mc {
+                                            // -m 达限：停读该输入但仍发计数尾
+                                            // （GNU 实测：-m 限计数也输出）
+                                            emit_try!(format::emit_count(
+                                                out,
+                                                show_name,
+                                                &name,
+                                                s.null_separator,
+                                                count
+                                            ));
+                                            break 'records;
+                                        }
+                                    }
+                                }
+                            } else if !i_gate {
+                                let mut limit_hit = false;
+                                for seg in rec.split(|&b| b == 0) {
+                                    let (_, seg_sel, _) = evaluate(&matcher, seg, &mut scratch, s);
+                                    if seg_sel {
+                                        count += 1;
+                                        if let Some(mc) = s.max_count {
+                                            if count >= mc {
+                                                limit_hit = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                // rc 状态：缺省用行级原始选中（Z1/P27 实测；
+                                // 段/行级不一致仅 -f 含 NUL 模式——登记）；
+                                // -I 延后到 EOF（清零逻辑）。
+                                if s.binary_files == BinaryFiles::Binary && sel {
+                                    st.selected = true;
+                                }
+                                if limit_hit {
+                                    // -m 达限（段级）：停读该输入但仍发计数尾
+                                    // （GNU 实测 B13：-m2 -c 段限 → "2"）
+                                    emit_try!(format::emit_count(
+                                        out,
+                                        show_name,
+                                        &name,
+                                        s.null_separator,
+                                        count
+                                    ));
                                     break 'records;
                                 }
                             }
@@ -278,41 +421,51 @@ fn search(
                                 for a in actions {
                                     match a {
                                         CtxAction::Separator => {
-                                            emit_try!(format::emit_separator(out, &s.group_sep));
+                                            // 被抑制组不发分隔符（Z25/Z31 单组
+                                            // 无法判别多组边界——登记）。
+                                            if !supp {
+                                                emit_try!(format::emit_separator(
+                                                    out,
+                                                    &s.group_sep
+                                                ));
+                                            }
                                         }
                                         CtxAction::Match { line } => {
                                             // -o：仅发匹配区间（实测零宽不发）；
                                             // 上下文行在 -o 下抑制（实测 Y9）
-                                            if s.only_matching {
-                                                for m in &spans {
-                                                    // GNU 实测 T12：-b -o 报匹配的
-                                                    // 绝对偏移（记录起始 + 区间起点）
+                                            if !supp {
+                                                if s.only_matching {
+                                                    for m in &spans {
+                                                        // GNU 实测 T12：-b -o 报
+                                                        // 匹配的绝对偏移（记录起始
+                                                        // + 区间起点）
+                                                        emit_try!(format::emit_line(
+                                                            out,
+                                                            &prefix,
+                                                            line,
+                                                            meta.offset + m.start as u64,
+                                                            true,
+                                                            &rec[m.start..m.end],
+                                                        ));
+                                                    }
+                                                } else {
                                                     emit_try!(format::emit_line(
                                                         out,
                                                         &prefix,
                                                         line,
-                                                        meta.offset + m.start as u64,
+                                                        meta.offset,
                                                         true,
-                                                        &rec[m.start..m.end],
+                                                        &rec,
                                                     ));
                                                 }
-                                            } else {
-                                                emit_try!(format::emit_line(
-                                                    out,
-                                                    &prefix,
-                                                    line,
-                                                    meta.offset,
-                                                    true,
-                                                    &rec,
-                                                ));
-                                            }
-                                            any_emitted = true;
-                                            if s.line_buffered {
-                                                let _ = out.flush();
+                                                any_emitted = true;
+                                                if s.line_buffered {
+                                                    let _ = out.flush();
+                                                }
                                             }
                                         }
                                         CtxAction::Context { line } => {
-                                            if !s.only_matching {
+                                            if !s.only_matching && !supp {
                                                 if line == meta.line_no {
                                                     // 尾随上下文：当前记录
                                                     emit_try!(format::emit_line(
@@ -338,39 +491,65 @@ fn search(
                                         }
                                     }
                                 }
+                                // 状态贡献（与普通行模式同规则）
+                                if sel {
+                                    if s.binary_files == BinaryFiles::WithoutMatch {
+                                        if !supp {
+                                            file_sel = true;
+                                        }
+                                    } else {
+                                        st.selected = true;
+                                    }
+                                }
                                 if eng.stopped() {
                                     break 'records;
                                 }
                             } else if sel {
-                                // 普通行模式
-                                if s.only_matching {
-                                    for m in &spans {
+                                // 普通行模式（supp → 不发出；消息已按事件行处理）
+                                if !supp {
+                                    if s.only_matching {
+                                        for m in &spans {
+                                            emit_try!(format::emit_line(
+                                                out,
+                                                &prefix,
+                                                meta.line_no,
+                                                meta.offset + m.start as u64,
+                                                true,
+                                                &rec[m.start..m.end],
+                                            ));
+                                        }
+                                    } else {
                                         emit_try!(format::emit_line(
                                             out,
                                             &prefix,
                                             meta.line_no,
-                                            meta.offset + m.start as u64,
+                                            meta.offset,
                                             true,
-                                            &rec[m.start..m.end],
+                                            &rec,
                                         ));
                                     }
+                                    if s.line_buffered {
+                                        let _ = out.flush();
+                                    }
+                                }
+                                // 状态贡献：缺省立即（被抑制的选中 → 消息已置
+                                // rc0：P31/C-v-bin0/X11 实测）；-I 延后到 EOF
+                                // （标志触发 → 丢弃贡献，Z32b 实测）。
+                                if s.binary_files == BinaryFiles::WithoutMatch {
+                                    if !supp {
+                                        file_sel = true;
+                                    }
                                 } else {
-                                    emit_try!(format::emit_line(
-                                        out,
-                                        &prefix,
-                                        meta.line_no,
-                                        meta.offset,
-                                        true,
-                                        &rec,
-                                    ));
+                                    st.selected = true;
                                 }
-                                if s.line_buffered {
-                                    let _ = out.flush();
-                                }
-                                // -m：按输入计，达到上限停读（T15）
-                                if let Some(mc) = s.max_count {
-                                    if count >= mc {
-                                        break 'records;
+                                // -m：按输入计，达到上限停读（T15）；缺省计原始
+                                // 选中（含被抑制行，Z41 实测）；-I 仅未抑制。
+                                if !i_gate {
+                                    count += 1;
+                                    if let Some(mc) = s.max_count {
+                                        if count >= mc {
+                                            break 'records;
+                                        }
                                     }
                                 }
                             }
@@ -378,6 +557,25 @@ fn search(
                     }
                 }
                 Ok(false) => {
+                    // -I EOF 覆盖（Z32/Z51/Z32b 实测）：标志已触发 → 计数清零、
+                    // 行模式选中贡献丢弃；窗口跳过路径无记录（标志未置）。
+                    if s.binary_files == BinaryFiles::WithoutMatch {
+                        if bin_flag {
+                            if matches!(mode, Mode::Count) {
+                                count = 0;
+                            }
+                        } else {
+                            match mode {
+                                Mode::Lines { .. } if file_sel => {
+                                    st.selected = true;
+                                }
+                                Mode::Count if count > 0 => {
+                                    st.selected = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     // EOF 尾巴（实测：-L 零选中发名；-c 发计数）
                     match mode {
                         Mode::List { without: true } if count == 0 => {
@@ -449,7 +647,8 @@ fn resolve_patterns(
     let mut pats: Vec<Vec<u8>> = Vec::new();
     for src in &s.pattern_sources {
         match src {
-            PatternSource::Inline(v) => pats.push(v.clone()),
+            // GNU 实测（t1/t5/F6*）：位置模式与 -e 模式按 \n 字节拆分为多模式
+            PatternSource::Inline(v) => pats.extend(split_inline_pattern(v)),
             PatternSource::File(path) => {
                 let data: Vec<u8> = if path.as_bytes() == b"-" {
                     let mut buf = Vec::new();
@@ -476,6 +675,8 @@ fn resolve_patterns(
     Ok(pats)
 }
 
+/// `-f` 文件模式切分（实测规则 2）：按 `\n` 切分；尾随换行不产生额外空模式；
+/// 空文件 = 零模式。
 fn split_patterns(data: &[u8]) -> Vec<Vec<u8>> {
     if data.is_empty() {
         return Vec::new();
@@ -485,6 +686,13 @@ fn split_patterns(data: &[u8]) -> Vec<Vec<u8>> {
         pats.pop();
     }
     pats
+}
+
+/// 内联/-e 模式切分（GNU 实测 t1/t5/F6*）：按 `\n` 字节拆分为多模式，
+/// **尾随 `\n` 产生空模式**——与 `-f` 文件语义（尾随换行不产生额外空模式，
+/// t7/t7b 实测）不对称。`""` → `[""]`（单空模式，T04 夹具不受影响）。
+fn split_inline_pattern(v: &[u8]) -> Vec<Vec<u8>> {
+    v.split(|&b| b == b'\n').map(|x| x.to_vec()).collect()
 }
 
 /// ERE 前导 `*` 归一化：GNU 实测每星一条警告后忽略（差异 D7 处置）。
@@ -528,6 +736,18 @@ fn file_diag(err: &mut impl Write, prog: &str, name: &[u8], msg: &str) {
     let _ = writeln!(err, "{prog}: {}: {msg}", String::from_utf8_lossy(name));
 }
 
+/// 二进制消息（GNU 实测）：`{prog}: {name}: binary file matches` → stderr。
+/// `-s` 不抑制（P39/F-s 实测）；name 用 input_name（stdin 为 --label 或
+/// "(standard input)"；文件为真实路径——--label 不影响文件消息，P43/F-label
+/// 实测）。非 UTF-8 名 lossy（D13 同登记，M3-T5 字节精确化）。
+fn bin_diag(err: &mut impl Write, prog: &str, name: &[u8]) {
+    let _ = writeln!(
+        err,
+        "{prog}: {}: binary file matches",
+        String::from_utf8_lossy(name)
+    );
+}
+
 /// io::Error → GNU 风格 strerror 文案（无 "(os error N)" 后缀）。
 fn os_strerror(e: &std::io::Error) -> String {
     match e.raw_os_error() {
@@ -546,12 +766,13 @@ fn os_strerror(e: &std::io::Error) -> String {
 
 /// 选择管线：匹配计算（-w 边界过滤迭代 / -x 覆盖判定）与 -v 反转；
 /// `-o` 区间仅在「选中且非反转」时计算（实测 `-v -o` 无输出）。
+/// 返回 (matched 原始命中, sel 反转后选中, spans)。
 fn evaluate(
     matcher: &Matcher,
     rec: &[u8],
     scratch: &mut Vec<u8>,
     s: &Settings,
-) -> (bool, Vec<Match>) {
+) -> (bool, bool, Vec<Match>) {
     let raw: Option<Match> = if s.word_regexp {
         word_leftmost(matcher, rec, scratch)
     } else {
@@ -580,7 +801,7 @@ fn evaluate(
     } else {
         Vec::new()
     };
-    (sel, spans)
+    (matched, sel, spans)
 }
 
 /// `-w` 最左「边界有效」匹配：GNU 实测是带约束搜索而非事后检查

@@ -8,11 +8,13 @@
 //! - `args`：GNU getopt 兼容解析（实测语义基线见 docs/COMPATIBILITY.md）；
 //! - `engine`：模式匹配（POSIX regex 垫片 + 固定串），选择与区间分离；
 //! - `input`：记录读取（字节级、CRLF/NUL/末行无换行语义）；
+//! - `binary`：二进制文件检测（窗口预扫描 + 首读回放，M3-T3）；
 //! - `context`：上下文状态机（-A/-B/-C、组分隔、-m 交互）；
 //! - `format`：前缀/分隔符/-T/-Z 输出格式；
 //! - `runner`：搜索编排与退出状态聚合。
 
 pub mod args;
+pub mod binary;
 pub mod context;
 pub mod engine;
 pub mod format;

@@ -721,3 +721,206 @@ fn stderr_write_error_does_not_change_rc() {
     assert_eq!(r2.0, "code:0", "参照 P5 应 rc=0: {}", r2.0);
     assert_eq!(o2.0, r2.0, "P5 状态不一致");
 }
+
+// ---------------------------------------------------------------------------
+// M3-T3：二进制检测（GNU 3.11 实测模型；探测 ID 见 COMPATIBILITY
+// 「二进制检测实测语义基线」）。管道窗口为「读取时刻已可用」字节
+// （时序相关，GNU 同样——Z92 登记），窗口边界用例一律用文件。
+// ---------------------------------------------------------------------------
+
+/// 规则 2 大文件：NUL 位于 ≥98304（窗口外）→ 行级粘滞语义。
+fn rule2_data(line1: &[u8], filler: usize, tail: &[u8]) -> Vec<u8> {
+    let mut data = line1.to_vec();
+    data.extend_from_slice(&vec![b'q'; filler]);
+    data.push(0);
+    data.extend_from_slice(tail);
+    data
+}
+
+#[test]
+fn binary_detection_cases() {
+    // 小 stdin（单读即全量，窗口=整输入 → 规则 1 语义，确定性）
+    diff_case("B01", &[b"MATCH"], b"a\0b\nMATCH\n", &[]); // 命中 → 消息+rc0（P1）
+    diff_case("B02", &[b"MATCH"], b"a\0b\nzz\n", &[]); // 无命中 → rc1 静默（P2）
+    diff_case("B03", &[b"-c", b"f"], b"f\0f\0f\n", &[]); // 段计数（Z1）
+    diff_case("B04", &[b"-c", b"-v", b"f"], b"f\0z\nzz\n", &[]); // -vc 段计数（Z29）
+    diff_case("B05", &[b"-a", b"-c", b"f"], b"f\0f\0f\n", &[]); // -a 行计数（Z12）
+    diff_case("B06", &[b"-a", b"f"], b"f\0f\0f\n", &[]); // -a 原样输出（Z12b/P35）
+    diff_case("B07", &[b"-I", b"f"], b"f\0f\0f\n", &[]); // -I 命中 → 静默 rc1（P36）
+    diff_case("B08", &[b"-I", b"-c", b"f"], b"f\0f\0f\n", &[]); // -I -c → 0（P36b）
+    diff_case("B09", &[b"-q", b"f"], b"f\0f\0f\n", &[]); // -q → rc0 静默（P30）
+    diff_case("B10", &[b"-l", b"MATCH"], b"a\0MATCH\n", &[]); // -l 列出（P28）
+    diff_case("B11", &[b"-L", b"MATCH"], b"a\0b\nzz\n", &[]); // -L 无命中列出 rc1（C-L-bin2）
+    diff_case("B12", &[b"-c", b""], b"f\0\n", &[]); // 空段计数（Z72）
+    diff_case("B13", &[b"-c", b"-m2", b"f"], b"f\0f\0f\n", &[]); // -m 段限（Z21）
+    diff_case("B13b", &[b"-c", b"-m1", b"f"], b"f\0f\0f\n", &[]); // -m1 段限 → "1"（计数尾必发）
+    diff_case(
+        "B13c",
+        &[b"-c", b"-m1", b"x", b"f1.bin", b"f2.bin"],
+        b"",
+        &[("f1.bin", b"x\nx\n"), ("f2.bin", b"x\n")],
+    ); // 多文件 -m 按输入计 + 计数尾
+    diff_case("B13d", &[b"-a", b"-c", b"-m1", b"f"], b"f\nf\n", &[]); // -a 行限 → "1"
+    diff_case("B14", &[b"-z", b"a"], b"a\0b\n", &[]); // -z 禁用检测（P45）
+    diff_case("B15", &[b"--label=LBL", b"MATCH"], b"a\0MATCH\n", &[]); // stdin+label → 消息名 LBL（S-label）
+    diff_case("B16", &[b"-A1", b"MATCH"], b"MATCH\na\0b\n", &[]); // 上下文 → 消息（P32）
+    diff_case("B17", &[b"-o", b"MATCH"], b"a\0MATCH\n", &[]); // -o → 消息（P40）
+    diff_case("B18", &[b"-n", b"MATCH"], b"a\0MATCH\n", &[]); // -n → 消息（P41）
+    diff_case("B19", &[b"-s", b"MATCH"], b"a\0MATCH\n", &[]); // -s 不抑制消息（P39）
+    diff_case("B20", &[b"-b", b"MATCH"], b"a\0MATCH\n", &[]); // -b → 消息（P48）
+    diff_case(
+        "B21",
+        &[b"MATCH", b"f1.bin", b"absent-b"],
+        b"",
+        &[("f1.bin", b"a\0MATCH\n")],
+    ); // 二进制+缺文件共存 rc2（G-mix-err）
+    diff_case(
+        "B22",
+        &[b"MATCH", b"g1.bin", b"g2.bin"],
+        b"",
+        &[("g1.bin", b"a\0MATCH1\n"), ("g2.bin", b"b\0MATCH2\n")],
+    ); // 双二进制 → 两条消息（D2）
+    diff_case(
+        "B23",
+        &[b"--label=LBL", b"MATCH", b"f1.bin"],
+        b"",
+        &[("f1.bin", b"a\0MATCH\n")],
+    ); // 文件+label → 消息用真实名（P43/F-label）
+    diff_case("B24", &[b"-v", b"MATCH"], b"a\0MATCH\n", &[]); // -v 全命中 → 消息（P31）
+    diff_case("B25", &[b"-v", b"MATCH"], b"a\0b\nzz\n", &[]); // -v 有选中 → 消息（C-v-bin0）
+}
+
+#[test]
+fn binary_window_boundary_cases() {
+    // R1 窗口边界（文件实测）：NUL@98303 → 二进制（追溯）；@98304 → 非追溯。
+    let mk = |pos: usize| -> Vec<u8> {
+        let mut data = vec![b'f'; pos + 10];
+        data[0..6].copy_from_slice(b"MATCH\n");
+        data[pos] = 0;
+        data
+    };
+    let d303 = mk(98303);
+    let d304 = mk(98304);
+    diff_case("W98303", &[b"MATCH"], b"", &[("w.bin", d303.as_slice())]);
+    diff_case("W98304", &[b"MATCH"], b"", &[("w.bin", d304.as_slice())]);
+}
+
+#[test]
+fn binary_rule2_cases() {
+    // R2 行级粘滞：标志前行正常发出；标志行起选中抑制；消息 = 标志后首个
+    // 事件行（matched||sel；-v 下任何行皆事件行）。NUL 均 ≥98304。
+    // X10：行1 干净命中发出；行2 命中+NUL → 抑制+消息
+    diff_case(
+        "R10",
+        &[b"z"],
+        b"",
+        &[("x.bin", rule2_data(b"z\n", 100000, b"zqqqqq\n").as_slice())],
+    );
+    // X11：标志行无命中 → 无消息
+    diff_case(
+        "R11",
+        &[b"z"],
+        b"",
+        &[("x.bin", rule2_data(b"z\n", 100000, b"qqqqq\n").as_slice())],
+    );
+    // X14：标志行在前（无命中），命中在后 → 消息
+    diff_case(
+        "R14",
+        &[b"z"],
+        b"",
+        &[("x.bin", rule2_data(b"", 99998, b"q\nz\n").as_slice())],
+    );
+    // Z25 上下文：标志前 match+context 发出；标志后抑制 + 消息
+    diff_case(
+        "R25",
+        &[b"-A1", b"f"],
+        b"",
+        &[(
+            "x.bin",
+            rule2_data(b"f\nctx\n", 99000, b"q\nf\n").as_slice(),
+        )],
+    );
+    // Z32b：-I 行模式：标志前发出、rc1（EOF 覆盖）
+    let z32 = rule2_data(b"f\n", 99000, b"q\n");
+    diff_case("R32b", &[b"-I", b"f"], b"", &[("x.bin", z32.as_slice())]);
+    diff_case(
+        "R32c",
+        &[b"-I", b"-c", b"f"],
+        b"",
+        &[("x.bin", z32.as_slice())],
+    );
+    diff_case(
+        "R32l",
+        &[b"-I", b"-l", b"f"],
+        b"",
+        &[("x.bin", z32.as_slice())],
+    );
+    diff_case(
+        "R32L",
+        &[b"-I", b"-L", b"f"],
+        b"",
+        &[("x.bin", z32.as_slice())],
+    );
+    // Z53c：-I -L 仅标志后命中 → 列出 rc1
+    diff_case(
+        "R53c",
+        &[b"-I", b"-L", b"f"],
+        b"",
+        &[("x.bin", rule2_data(b"q\n", 99000, b"q\nf\n").as_slice())],
+    );
+    // Z42：-L 规则2 无命中 → 列出 rc1
+    diff_case(
+        "R42",
+        &[b"-L", b"f"],
+        b"",
+        &[("x.bin", rule2_data(b"q\n", 99000, b"q\n").as_slice())],
+    );
+    // Z86：-v 规则2：标志前选中发出；标志行原始命中（排除）→ 消息仍发
+    diff_case(
+        "R86",
+        &[b"-v", b"z"],
+        b"",
+        &[("x.bin", rule2_data(b"q\nz", 99000, b"q\nzz\n").as_slice())],
+    );
+    // Z36：-m1 规则2：标志前命中 → 早停无消息
+    diff_case(
+        "R36",
+        &[b"-m1", b"f"],
+        b"",
+        &[("x.bin", rule2_data(b"f\n", 99000, b"f\n").as_slice())],
+    );
+    // Z34：-q -I 规则1（窗口二进制）→ rc1 静默
+    diff_case(
+        "R34",
+        &[b"-q", b"-I", b"MATCH"],
+        b"",
+        &[("x.bin", b"a\0MATCH\n")],
+    );
+    // Z27c：规则2 默认 -c 段计数不受标志影响
+    diff_case(
+        "R27c",
+        &[b"-c", b"f"],
+        b"",
+        &[("x.bin", rule2_data(b"q\n", 99000, b"f\n").as_slice())],
+    );
+}
+
+#[test]
+fn pattern_lf_split_cases() {
+    // GNU 实测：位置/-e 模式按 \n 拆分为多模式（尾随 \n 产生空模式——
+    // 与 -f 语义不对称，t1 vs t7b）；对 BRE/ERE/-F 与行/计数/-o 均生效。
+    diff_case("S01", &[b"-c", b"a\nc"], b"a\nb\nc\n", &[]); // 拆 a,c → 2（F6-split）
+    diff_case("S02", &[b"a\nc"], b"a\nb\nc\n", &[]); // 行模式发出 a/c 行（F6-line）
+    diff_case("S03", &[b"-c", b"a\n"], b"a\nb\nc\n", &[]); // ["a",""] → 3（t1）
+    diff_case("S04", &[b"-c", b"\n"], b"a\nb\nc\n", &[]); // ["",""] → 3（t2）
+    diff_case("S05", &[b"-v", b"-e", b"a\nb"], b"a\nb\nc\n", &[]); // -v 拆分 → 选中 c（t9b）
+    diff_case("S06", &[b"-E", b"-c", b"a\nc"], b"a\nb\nc\n", &[]); // ERE 拆分（F6-E）
+    diff_case("S07", &[b"-F", b"-c", b"a\nc"], b"a\nb\nc\n", &[]); // -F 拆分（F6-F）
+    diff_case(
+        "S08",
+        &[b"-c", b"-e", b"a\nb", b"-e", b"zz"],
+        b"a\nb\nc\n",
+        &[],
+    ); // 多 -e 各自拆分（F6-multi）
+    diff_case("S09", &[b"-o", b"x\ny"], b"xa\nbx\n", &[]); // -o 拆分区间（F7-o）
+}

@@ -153,10 +153,18 @@ fn grep_file(args: &[&str], stdin: &[u8]) -> Output {
 }
 
 #[test]
-fn binary_nul_in_line_mode_is_kept_verbatim() {
-    // 批次 A 无二进制检测（M3-T3）：NUL 按普通字节处理，原样输出。
-    // GNU 默认会对含 NUL 输入报 "binary file matches"（stderr）——差异登记，
-    // 此测试固定批次 A 现状，M3-T3 实现检测后更新。
+fn binary_nul_default_message_and_a_verbatim() {
+    // M3-T3（GNU 3.11 实测）：缺省二进制检测——含 NUL 输入有命中 →
+    // stderr 一次性消息 + rc0、stdout 空；无命中 → rc1 无消息；
+    // -a/--binary-files=text → 原样输出（NUL 按普通字节）。
+    let prog = bin().to_string_lossy().into_owned();
+    let msg = format!("{prog}: (standard input): binary file matches\n");
     let o = grep(&["a"], b"a\0b\n");
+    assert_out(&o, b"", msg.as_bytes(), 0);
+    let o = grep(&["z"], b"a\0b\n");
+    assert_out(&o, b"", b"", 1);
+    let o = grep(&["-a", "a"], b"a\0b\n");
+    assert_out(&o, b"a\0b\n", b"", 0);
+    let o = grep(&["--binary-files=text", "a"], b"a\0b\n");
     assert_out(&o, b"a\0b\n", b"", 0);
 }
