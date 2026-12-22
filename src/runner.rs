@@ -41,6 +41,7 @@ use crate::engine::{self, Kind, Match, Matcher};
 use crate::format::{self, Prefix};
 use crate::input::{RecordMeta, RecordReader, Separator};
 use crate::traverse::{Ctx as TraverseCtx, Filters, InputSpec, Traversal};
+use crate::uni;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
@@ -241,6 +242,12 @@ fn search(
             BinaryFiles::Binary => matches!(mode, Mode::Lines { .. }),
             BinaryFiles::WithoutMatch => true,
         };
+    // D15 编码错误检查门（GNU grep.c print_line_head 条件实测：
+    // `binary_files != TEXT` 即检查——含 -I；消息仅 Binary 模式）。
+    // 判据 = 整行（或 -o 匹配区间）编码有效性（imbrlen 语义，uni::line_valid；
+    // 单字节 locale 恒有效——GNU unibyte 路径等价）。-q/-c/-l 无发出候选
+    // → 不检查（Mode 门）。
+    let enc_gate = s.binary_files != BinaryFiles::Text && matches!(mode, Mode::Lines { .. });
     // 6. 主循环
     let mut st = Status::default();
     // 上下文模式的全局标志：此前任何输入发过上下文行（文件边界分隔，实测）
@@ -288,6 +295,7 @@ fn search(
         let mut window_binary = false; // R1 窗口（预扫描）
         let mut bin_flag = false; // R2 行级粘滞标志
         let mut bin_msg = false; // 消息已发（每文件一次）
+        let mut enc_flag = false; // D15：编码错误抑制标志（EOF 消息触发）
         let mut file_sel = false; // -I 行模式：延后判定选中贡献
         // R1 窗口预扫描（检测启用时）：单读语义如实复现 GNU 短读行为——
         // 文件通常读满窗口；管道为读取时刻已可用字节（时序相关，GNU 同样，
@@ -379,6 +387,23 @@ fn search(
                     // 抑制判定（实测模型见 COMPATIBILITY「二进制检测」）：
                     // detect 启用且（窗口二进制或标志已置）→ 本行选中不发出。
                     let supp = detect && (window_binary || bin_flag);
+                    // D15 编码错误（GNU print_line_head/print_line_middle 实测）：
+                    // 行模式 = 整行检查；-o = 逐匹配区间检查（首个坏区间弃整行
+                    // 区间，GNU print_line_middle return NULL）；零宽/空区间无
+                    // 发出候选 → 不检查。坏行 = 发出候选被抑制 + 置标志；
+                    // NUL 抑制（supp）生效时 GNU out_quiet 不调 prline → 不置标志。
+                    let bad = enc_gate
+                        && if s.only_matching {
+                            !spans.is_empty()
+                                && spans.iter().any(|m| !uni::line_valid(&rec[m.start..m.end]))
+                        } else {
+                            !uni::line_valid(&rec)
+                        };
+                    if bad && !supp && sel {
+                        // 匹配/反选行是发出候选（-v 下 sel=反选行）；尾随/前导
+                        // 候选在各发射点检查。
+                        enc_flag = true;
+                    }
                     // 二进制消息（仅缺省 binary + 行模式；-I/-a/-z/-c/-q/-l/-L
                     // 无消息）：窗口/标志后首个「事件行」（matched || sel——
                     // -v 下任何行皆事件行，Z86/Z24 实测）→ 一次性 stderr 消息
@@ -485,8 +510,14 @@ fn search(
                         Mode::Lines { context } => {
                             if context {
                                 let eng = &mut ctx_engine;
-                                let actions =
-                                    eng.feed(meta.line_no, meta.offset, &rec, sel, any_emitted);
+                                let actions = eng.feed(
+                                    meta.line_no,
+                                    meta.offset,
+                                    &rec,
+                                    sel,
+                                    any_emitted,
+                                    bad,
+                                );
                                 for a in actions {
                                     match a {
                                         CtxAction::Separator => {
@@ -536,25 +567,43 @@ fn search(
                                         CtxAction::Context { line } => {
                                             if !s.only_matching && !supp {
                                                 if line == meta.line_no {
-                                                    // 尾随上下文：当前记录
-                                                    emit_try!(format::emit_line(
-                                                        out,
-                                                        &prefix,
-                                                        line,
-                                                        meta.offset,
-                                                        false,
-                                                        &rec,
-                                                    ));
+                                                    // 尾随上下文：当前记录（D15：
+                                                    // 坏行 → 抑制 + 标志；GNU
+                                                    // prpending 光标粘滞 → 引擎已
+                                                    // stalled，后续尾随全弃）
+                                                    if bad {
+                                                        enc_flag = true;
+                                                    } else {
+                                                        emit_try!(format::emit_line(
+                                                            out,
+                                                            &prefix,
+                                                            line,
+                                                            meta.offset,
+                                                            false,
+                                                            &rec,
+                                                        ));
+                                                        any_emitted = true;
+                                                        if s.line_buffered {
+                                                            let _ = out.flush();
+                                                        }
+                                                    }
                                                 } else if let Some(p) = eng.pending_record(line) {
-                                                    // 前导上下文：窗口快照
-                                                    emit_try!(format::emit_line(
-                                                        out, &prefix, p.line, p.offset, false,
-                                                        &p.bytes,
-                                                    ));
-                                                }
-                                                any_emitted = true;
-                                                if s.line_buffered {
-                                                    let _ = out.flush();
+                                                    // 前导上下文：窗口快照（D15：
+                                                    // 坏快照 → 抑制 + 标志；GNU
+                                                    // 前导 prline 失败 → 跳过、
+                                                    // 调用方推进）
+                                                    if uni::line_valid(&p.bytes) {
+                                                        emit_try!(format::emit_line(
+                                                            out, &prefix, p.line, p.offset, false,
+                                                            &p.bytes,
+                                                        ));
+                                                        any_emitted = true;
+                                                        if s.line_buffered {
+                                                            let _ = out.flush();
+                                                        }
+                                                    } else {
+                                                        enc_flag = true;
+                                                    }
                                                 }
                                             }
                                         }
@@ -574,8 +623,9 @@ fn search(
                                     break 'records;
                                 }
                             } else if sel {
-                                // 普通行模式（supp → 不发出；消息已按事件行处理）
-                                if !supp {
+                                // 普通行模式（supp → 不发出；消息已按事件行处理；
+                                // D15 坏行 → 不发出，标志已按 sel&&bad 置）
+                                if !supp && !bad {
                                     if s.only_matching {
                                         for m in &spans {
                                             emit_try!(format::emit_line(
@@ -678,6 +728,15 @@ fn search(
                     break 'records;
                 }
             }
+        }
+        // D15（M4-T2）：编码错误消息（GNU grep.c 实测：编码错误行被抑制 →
+        // 置标志 → EOF 时 `{name}: binary file matches` 一次性；与 NUL 消息
+        // 共用 bin_msg 单发；时序 = 本输入 stdout 全部发出之后（交织探测：
+        // 后续好行先出、消息殿后）；-q/-c/-l 无标志（无发出候选）；-I 不
+        // 发消息；-a/text 不检查；rc 由选中贡献承载（坏匹配行 sel → rc0）。
+        if enc_flag && !bin_msg && s.binary_files == BinaryFiles::Binary {
+            // bin_msg 不再置位：EOF 后本输入的该标志无读取点（下输入重置）。
+            bin_diag(out, err, prog, &name);
         }
         if write_failed {
             break 'inputs;
@@ -916,7 +975,9 @@ fn word_leftmost(matcher: &Matcher, rec: &[u8], scratch: &mut Vec<u8>) -> Option
     None
 }
 
-/// `-w` 的全部边界有效不重叠区间（`-o` 用）；零宽跳过并前进。
+/// `-w` 的全部边界有效不重叠区间（`-o` 用）；零宽跳过并前进（GNU T11：
+/// 零宽命中计数但不发区间——boundary_ok 现对零宽按边界规则判真，此处
+/// 显式过滤防 `-o -w ''` 发空区间/死循环）。
 fn word_all(matcher: &Matcher, rec: &[u8], scratch: &mut Vec<u8>) -> Vec<Match> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -925,7 +986,7 @@ fn word_all(matcher: &Matcher, rec: &[u8], scratch: &mut Vec<u8>) -> Vec<Match> 
             Some(m) => m,
             None => break,
         };
-        if engine::boundary_ok(rec, &m) {
+        if engine::boundary_ok(rec, &m) && !m.is_empty() {
             out.push(m);
             pos = m.end;
         } else {

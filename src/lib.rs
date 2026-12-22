@@ -22,6 +22,7 @@ pub mod format;
 pub mod input;
 pub mod runner;
 pub mod traverse;
+pub mod uni;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

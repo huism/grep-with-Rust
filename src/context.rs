@@ -47,6 +47,12 @@ pub struct ContextEngine {
     trailing_until: Option<u64>,
     limit_reached: bool,
     stopped: bool,
+    /// D15（M4-T2）：尾随窗口被编码错误行截滞（GNU prpending 光标粘滞
+    /// 语义——prline 早退不更新 lastout → 后续尾随行全部丢弃，直至新组）。
+    stalled: bool,
+    /// GNU prtext `used`：曾执行过任何组事件（含全抑制组）——首组之后
+    /// lastout 粘滞为 0 时组分隔恒发（p != lastout 判据，F 形态探测）。
+    used: bool,
 }
 
 impl ContextEngine {
@@ -61,6 +67,8 @@ impl ContextEngine {
             trailing_until: None,
             limit_reached: false,
             stopped: false,
+            stalled: false,
+            used: false,
         }
     }
 
@@ -77,6 +85,11 @@ impl ContextEngine {
     /// 喂入一条记录，返回应执行的动作序列（顺序即发射顺序）。
     ///
     /// `global_emitted`：此前任何输入是否发过上下文模式的行（文件边界分隔）。
+    /// `bad`：本记录含编码错误（D15/M4-T2——GNU print_line_head 判据，
+    /// runner 计算）：匹配行坏 → 不发 Match 动作且尾随窗口截滞（GNU
+    /// prline 早退 → lastout 粘滞）；尾随行坏 → 发 Context 动作（runner
+    /// 抑制并发消息标志）但光标粘滞、后续尾随全部截滞；前导/窗口外行
+    /// 不受影响（GNU 调用方推进）。
     pub fn feed(
         &mut self,
         line: u64,
@@ -84,12 +97,14 @@ impl ContextEngine {
         bytes: &[u8],
         selected: bool,
         global_emitted: bool,
+        bad: bool,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         if self.stopped {
             return actions;
         }
-        // 已达 -m 上限：只发尾随窗口，耗尽即停
+        // 已达 -m 上限：只发尾随窗口，耗尽即停（-m × 编码错误为病理组合，
+        // 粘滞语义未建模——登记）
         if self.limit_reached {
             match self.trailing_until {
                 Some(tu) if line <= tu => {
@@ -107,11 +122,14 @@ impl ContextEngine {
         }
         if selected {
             self.match_count += 1;
-            // 分隔判定
+            // 新组：粘滞复位（GNU prtext 重置 pending、匹配发射后 lastout 前进）
+            self.stalled = false;
+            // 分隔判定（GNU prtext：used && p != lastout——lastout 粘滞为 0
+            // （首组坏匹配全抑制）时恒分隔）
             let first_group = self.last_emitted.is_none();
             let s_start = line.saturating_sub(self.before);
             if first_group {
-                if global_emitted {
+                if global_emitted || self.used {
                     actions.push(Action::Separator);
                 }
             } else if let Some(le) = self.last_emitted {
@@ -119,6 +137,7 @@ impl ContextEngine {
                     actions.push(Action::Separator);
                 }
             }
+            self.used = true;
             // 前导窗口（去重：仅行号大于上次已发者）
             let lines: Vec<u64> = self.pending.iter().map(|p| p.line).collect();
             for pl in lines {
@@ -127,9 +146,15 @@ impl ContextEngine {
                 }
             }
             // 注意：不清空 pending——陈旧记录行号 ≤ last_emitted，去重保证
-            // 不会重发；修剪由下方 push 时的容量控制完成。
-            actions.push(Action::Match { line });
-            self.last_emitted = Some(line);
+            // 不会重发；修剪由 push_pending 的容量控制完成。
+            if bad {
+                // D15：坏匹配行——GNU prline 失败 → 无 Match 动作、lastout
+                // 粘滞（last_emitted 不更新）、尾随窗口截滞。
+                self.stalled = true;
+            } else {
+                actions.push(Action::Match { line });
+                self.last_emitted = Some(line);
+            }
             self.trailing_until = Some(line.saturating_add(self.after));
             if let Some(mc) = self.max_count {
                 if self.match_count >= mc {
@@ -139,22 +164,36 @@ impl ContextEngine {
         } else {
             let in_trailing = self.trailing_until.is_some_and(|tu| line <= tu);
             let dedup_ok = self.last_emitted.is_none_or(|le| line > le);
-            if in_trailing && dedup_ok {
-                actions.push(Action::Context { line });
-                self.last_emitted = Some(line);
-            } else {
-                self.pending.push(PendingRec {
-                    line,
-                    offset,
-                    bytes: bytes.to_vec(),
-                });
-                let before_usize = self.before.min(usize::MAX as u64) as usize;
-                while self.pending.len() > before_usize {
-                    self.pending.remove(0);
+            if in_trailing && dedup_ok && !self.stalled {
+                if bad {
+                    // 首个坏尾随行：发动作（runner 抑制 + 置消息标志）、
+                    // 光标粘滞（last_emitted 不更新）、后续尾随截滞；行仍入
+                    // 前导窗口（GNU：行留在缓冲区，可供后续组前导扫描——G 探测）。
+                    actions.push(Action::Context { line });
+                    self.stalled = true;
+                    self.push_pending(line, offset, bytes);
+                } else {
+                    actions.push(Action::Context { line });
+                    self.last_emitted = Some(line);
                 }
+            } else {
+                self.push_pending(line, offset, bytes);
             }
         }
         actions
+    }
+
+    /// 前导窗口压入（容量 = before；陈旧项由行号去重挡住重发）。
+    fn push_pending(&mut self, line: u64, offset: u64, bytes: &[u8]) {
+        self.pending.push(PendingRec {
+            line,
+            offset,
+            bytes: bytes.to_vec(),
+        });
+        let before_usize = self.before.min(usize::MAX as u64) as usize;
+        while self.pending.len() > before_usize {
+            self.pending.remove(0);
+        }
     }
 }
 
@@ -172,7 +211,22 @@ mod tests {
         let mut e = ContextEngine::new(before, after, max);
         let mut out = Vec::new();
         for &(line, sel) in lines {
-            for a in e.feed(line, 0, b"x", sel, false) {
+            for a in e.feed(line, 0, b"x", sel, false, false) {
+                out.push((a, line));
+            }
+            if e.stopped() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// D15 粘滞序列驱动：`(行号, 选中, 编码错误)` 三元组。
+    fn drive_bad(lines: &[(u64, bool, bool)], before: u64, after: u64) -> Vec<(Action, u64)> {
+        let mut e = ContextEngine::new(before, after, None);
+        let mut out = Vec::new();
+        for &(line, sel, bad) in lines {
+            for a in e.feed(line, 0, b"x", sel, false, bad) {
                 out.push((a, line));
             }
             if e.stopped() {
@@ -262,12 +316,12 @@ mod tests {
     fn m_limit_selected_in_window_emits_as_context() {
         // 实测：-m1 -C1 于 "x x y" → "1:x\n2-x"：上限后窗口内选中行仍作上下文
         let mut e = ContextEngine::new(1, 1, Some(1));
-        let a1: Vec<Action> = e.feed(1, 0, b"x", true, false);
+        let a1: Vec<Action> = e.feed(1, 0, b"x", true, false, false);
         assert_eq!(a1, vec![Action::Match { line: 1 }]);
-        let a2: Vec<Action> = e.feed(2, 0, b"x", true, false); // 选中但在窗口内
+        let a2: Vec<Action> = e.feed(2, 0, b"x", true, false, false); // 选中但在窗口内
         assert_eq!(a2, vec![Action::Context { line: 2 }]); // 作上下文（非 Match）
         assert!(e.stopped()); // 窗口耗尽（after=1 → tu=2）
-        let a3: Vec<Action> = e.feed(3, 0, b"y", false, false);
+        let a3: Vec<Action> = e.feed(3, 0, b"y", false, false, false);
         assert!(a3.is_empty()); // 已停
     }
 
@@ -312,8 +366,97 @@ mod tests {
         // 提示词第 6 节：上下文数字极大时内存随实际数据增长，不按 NUM 预分配
         let mut e = ContextEngine::new(u64::MAX, u64::MAX, None);
         for i in 1..=5u64 {
-            let _ = e.feed(i, 0, b"x", i == 3, false);
+            let _ = e.feed(i, 0, b"x", i == 3, false, false);
         }
         assert!(e.pending.len() <= 5);
+    }
+
+    // D15（M4-T2）：编码错误粘滞语义（GNU grep.c prpending/prtext 实测，
+    // 探测 B/D/F/G 批次）
+
+    #[test]
+    fn d15_bad_match_line_stalls_trailing() {
+        // F 形态：a(好) x\xff(坏匹配) b —— 前导 a 发出、匹配抑制、尾随 b 截滞
+        let acts = drive_bad(
+            &[(1, false, false), (2, true, true), (3, false, false)],
+            1,
+            1,
+        );
+        let kinds: Vec<_> = acts
+            .iter()
+            .map(|(a, l)| (std::mem::discriminant(a), *l))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                // 行 2 匹配：前导 Ctx(1)（前导坏行与否由 runner 检查快照）；
+                // 无 Match 动作（坏行抑制）
+                (std::mem::discriminant(&Action::Context { line: 1 }), 2),
+            ]
+        );
+        // 行 3 在尾随窗口内但已粘滞 → 无动作（入前导窗口）
+    }
+
+    #[test]
+    fn d15_bad_trailing_truncates_and_next_group_separator() {
+        // G 形态：good(1 匹配) q\xff(2 坏尾随) q2(3) good2(4 匹配)，C1：
+        // 行 2 发 Context 动作（runner 抑制+标志）且粘滞；行 3 无尾随动作
+        // （入前导窗口）；行 4 新组：le 粘滞在 1 → s_start=3 > 2 → 分隔 +
+        // 前导 Ctx(3) + Match(4)（GNU G 探测：-- 与 -q2 照发）。
+        let acts = drive_bad(
+            &[
+                (1, true, false),
+                (2, false, true),
+                (3, false, false),
+                (4, true, false),
+            ],
+            1,
+            1,
+        );
+        let kinds: Vec<_> = acts
+            .iter()
+            .map(|(a, l)| (std::mem::discriminant(a), *l))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (std::mem::discriminant(&Action::Match { line: 1 }), 1),
+                // 坏尾随行：动作照发（runner 抑制）
+                (std::mem::discriminant(&Action::Context { line: 2 }), 2),
+                // 行 4：分隔（粘滞 le=1）+ 前导 Ctx(3) + Match(4)
+                (std::mem::discriminant(&Action::Separator), 4),
+                (std::mem::discriminant(&Action::Context { line: 3 }), 4),
+                (std::mem::discriminant(&Action::Match { line: 4 }), 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn d15_bad_leading_snapshot_available() {
+        // 坏前导行仍在窗口（runner 检查快照字节后抑制）：q\xff(1) good(2)
+        // 匹配 → 前导 Ctx(1) 动作发出（runner 抑制 + 标志）。
+        let acts = drive_bad(&[(1, false, false), (2, true, false)], 1, 0);
+        assert!(
+            acts.iter()
+                .any(|(a, l)| matches!(a, Action::Context { line: 1 }) && *l == 2)
+        );
+    }
+
+    #[test]
+    fn d15_first_group_bad_then_separator() {
+        // F 形态延伸：首组坏匹配（全抑制，lastout 粘滞 0）→ 次组 GNU
+        // `used && p != lastout` 恒分隔（探测推导，F/Lsep 批次）。
+        let acts = drive_bad(&[(1, true, true), (2, true, false)], 1, 0);
+        let kinds: Vec<_> = acts
+            .iter()
+            .map(|(a, l)| (std::mem::discriminant(a), *l))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (std::mem::discriminant(&Action::Separator), 2),
+                (std::mem::discriminant(&Action::Match { line: 2 }), 2),
+            ]
+        );
     }
 }

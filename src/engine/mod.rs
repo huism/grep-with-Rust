@@ -29,6 +29,8 @@ pub use fixed::FixedMatcher;
 pub use pcre::PcreMatcher;
 pub use posix::{EngineError, PosixRegex};
 
+use crate::uni;
+
 /// 一个匹配区间（记录内字节偏移，半开 `[start, end)`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Match {
@@ -830,20 +832,30 @@ pub fn compile_collected(
     }
 }
 
-/// 词构成字符（C locale 实测：alnum + `_`；UTF-8 locale 的 Unicode 词构成
-/// 属 M4-T2，差异登记）。
-pub fn word_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// `-w` 边界检查（GNU 实测）：匹配区间前后须为非词字符或记录边界；
-/// 零宽区间恒不满足（实测 `-w ''` 永不命中，rc=1）。
+/// 词构成字符判定（M4-T2 locale 感知，GNU 实测语义）：
+/// - 多字节 locale：iswalnum(wc) + `_`（é/中/µ/ß/ñ 为词构成、² 非——
+///   probeL2/L4 实测；GNU dfa.c「Word-constituent characters are those
+///   that satisfy iswalnum, plus '_'」）；
+/// - 单字节 locale：逐字节 alnum + `_`（C locale ≥0x80 字节非词——实测）；
+/// - 非法编码 → 非词（GNU 边界行为，probeL5 实测 `-w x` 于 "\xffx" 命中）。
+///
+/// 实现经 `crate::uni`（C 垫片 → libc locale 接口）。
+///
+/// **零宽区间同规则**（GNU -w 变体 `(^|[^[:alnum:]_])(pat)([^[:alnum:]_]|$)`
+/// 对空 pat：边界有效处命中——实测 `-w ''` 于 "²\n"（² 非词构成）rc0 命中、
+/// 于 ASCII 记录 rc1 永不命中；旧断言「零宽恒不满足」系 ASCII 文件特例，
+/// probeL2 修正）。选择计数含零宽命中；`-o` 区间不含（T11 规则，word_all
+/// 过滤）。
 pub fn boundary_ok(rec: &[u8], m: &Match) -> bool {
-    if m.is_empty() {
+    // 零宽候选须为字符边界（GNU DFA 字符对齐——实测 `-w ''` 于 "中\n" rc1，
+    // probeL2 字节中缝案例）；非零宽有效模式字节的匹配天然对齐（首字节
+    // ≥0xC0 或 ASCII，与延续字节 0x80–0xBF 不相交；无效字节 BACKREF 路径
+    // 两端字节级一致）。
+    if m.is_empty() && !uni::is_char_boundary(rec, m.start) {
         return false;
     }
-    let before_ok = m.start == 0 || !word_char(rec[m.start - 1]);
-    let after_ok = m.end == rec.len() || !word_char(rec[m.end]);
+    let before_ok = m.start == 0 || !uni::word_before(rec, m.start);
+    let after_ok = m.end == rec.len() || !uni::word_after(rec, m.end);
     before_ok && after_ok
 }
 

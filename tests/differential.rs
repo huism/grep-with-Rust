@@ -2197,19 +2197,22 @@ fn pcre_utf8_locale_cases() {
     // U04：非法 UTF-8 主语 → PCRE2 负 rc → 本方按无匹配（rc1 静默）——与
     // GNU 一致（GNU 对「无单 token 命中」的非法记录同样 rc1 静默）。
     diff_case_locale("U04", "en_US.utf8", &[s("-P"), s(".")], b"\xff\xfe\n");
-    // 登记 D15（不在此断言）：非法编码记录在 UTF-8 locale 下 GNU 的
-    // 分路径行为——单 token 模式（'a'/'.'/[ab]/\w）经快速路径命中
+    // D15（已处置，M4-T2）：非法编码记录在 UTF-8 locale 下的 GNU 行为
+    // 已实测锁定——单 token 模式（'a'/'.'/[ab]/\w）经快速路径命中
     // （行模式抑制+消息+rc0、-c 计数），-o 经分段/惰性跳过产出区间；
-    // 本方当前对非法主语一律无匹配（PCRE2 负 rc）。探测数据与机制分析
-    // 见 COMPATIBILITY D15；完整对齐归 M4-T2（locale 全组）。
+    // 本方 glibc 路径与 GNU 全矩阵一致（probeL1–L5 + U70–U88 差分），
+    // -P 路径 GNU ≡ 本方（PCRE2 负 rc → rc1 静默，两侧一致）。
+    // 探测数据与机制分析见 COMPATIBILITY「locale 与 Unicode 实测语义基线」。
     // U05：\X 扩展簇（UTF 模式）
     diff_case_locale("U05", "en_US.utf8", &[s("-Po"), s(r"\X")], b"\xc3\xa9\n");
     // U06：\b 与无 UCP 词构成（é 非词字符 → \bx 命中）
     diff_case_locale("U06", "en_US.utf8", &[s("-Po"), s(r"\bx")], b"\xc3\xa9x\n");
     // U07：ASCII 折叠正常
     diff_case_locale("U07", "en_US.utf8", &[s("-iP"), s("abc")], b"ABC\n");
-    // U08：非 ASCII 折叠——无 UCP → é 模式不匹配 É（GNU 实测 rc1；
-    // Unicode 折叠属 M4-T2 登记）
+    // U08：非 ASCII 折叠——两侧一致 rc0：PCRE2 CASELESS+UTF（无 UCP）仍对
+    // é~É 做 Unicode 大小写折叠；属性类（\w）仍 ASCII-only（U02 实测）。
+    // （旧注「无 UCP → GNU 实测 rc1」系早期探针夹具字节错误所致误判，
+    // probeL3 复核纠正。）
     diff_case_locale("U08", "en_US.utf8", &[s("-iP"), b"\xc3\xa9"], b"\xc3\x89\n");
     // U09：C locale 对照（字节模式：'.' 匹配单字节 c3）
     diff_case_locale("U09", "C", &[s("-P"), s(".")], b"\xc3\xa9\n");
@@ -2382,4 +2385,154 @@ fn regex_error_message_cases() {
         &[("f", zzz), ("fpcre", b"x(\n")],
     );
     diff_case("RX61", &[b"-P", b"-e", b"x(", b"f"], b"", &[("f", zzz)]);
+}
+
+// ---------------------------------------------------------------------------
+// M4-T2：locale 与 Unicode 语义（GNU grep 3.11 en_US.utf8/C.utf8/C 实测；
+// probeL1–L5 约 155 点 + 本轮补测全部锁定，机制分析见 COMPATIBILITY
+// 「locale 与 Unicode 实测语义基线」）：
+// - 折叠：正则路径 glibc REG_ICASE ≡ GNU counterpart 集（uc/lc/lonesome）；
+//   固定串路径 GNU chars 模式 ≡ 本方 Chars 模式（fold_set 同算法）；
+// - -w：词构成 = iswalnum + '_'（无效字节非词）；零宽候选须字符边界对齐；
+// - D15：编码错误行抑制 + EOF `{prog}: (standard input): binary file matches`
+//   （C locale 不检查；-c/-o/-l/-q/-I/-a/-m 各路径时机与输出锁定）；
+// - 字符类/区间：glibc ≡ GNU（含 [a-é] 多字节端点区间的两端一致性）。
+
+#[test]
+fn locale_unicode_cases() {
+    // —— 折叠：正则路径（-i）——
+    diff_case_locale("U10", "en_US.utf8", &[s("-i"), b"\xc3\xa9"], b"\xc3\x89\n"); // é~É
+    diff_case_locale("U11", "en_US.utf8", &[s("-i"), b"\xc3\x89"], b"\xc3\xa9\n"); // É~é
+    diff_case_locale("U12", "en_US.utf8", &[s("-i"), b"\xc4\xb1"], b"i\n"); // ı~i
+    diff_case_locale("U13", "en_US.utf8", &[s("-i"), b"i"], b"\xc4\xb1\n"); // i~ı
+    diff_case_locale("U14", "en_US.utf8", &[s("-i"), b"\xc5\xbf"], b"s\n"); // ſ~s
+    diff_case_locale("U15", "en_US.utf8", &[s("-i"), b"\xc2\xb5"], b"\xce\x9c\n"); // µ~Μ
+    diff_case_locale("U16", "en_US.utf8", &[s("-i"), b"\xc2\xb5"], b"\xce\xbc\n"); // µ~μ
+    diff_case_locale("U17", "en_US.utf8", &[s("-i"), b"\xcf\x82"], b"\xcf\x83\n"); // ς~σ
+    diff_case_locale("U18", "en_US.utf8", &[s("-i"), b"\xc4\xb0"], b"i\n"); // İ≁i（折叠不对称）
+    diff_case_locale("U19", "en_US.utf8", &[s("-i"), b"\xe2\x84\xaa"], b"k\n"); // K(kelvin)≁k
+    diff_case_locale("U20", "en_US.utf8", &[s("-i"), b"\xc3\x9f"], b"s\n"); // ß≁s（ß≁ss）
+    diff_case_locale("U21", "C.utf8", &[s("-i"), b"\xc3\xa9"], b"\xc3\x89\n"); // C.utf8 折叠一致
+    // —— 折叠：固定串路径（-iF）——
+    diff_case_locale("U30", "en_US.utf8", &[s("-iF"), b"\xc3\xa9"], b"\xc3\x89\n");
+    diff_case_locale("U31", "en_US.utf8", &[s("-iF"), b"\xc3\x89"], b"\xc3\xa9\n");
+    diff_case_locale("U32", "en_US.utf8", &[s("-iF"), b"\xc4\xb1"], b"i\n");
+    diff_case_locale("U33", "en_US.utf8", &[s("-iF"), b"\xc5\xbf"], b"s\n");
+    diff_case_locale("U34", "en_US.utf8", &[s("-iF"), b"\xc2\xb5"], b"\xce\x9c\n");
+    diff_case_locale("U35", "en_US.utf8", &[s("-iF"), b"\xcf\x82"], b"\xcf\x83\n");
+    diff_case_locale("U36", "en_US.utf8", &[s("-iF"), b"\xc4\xb0"], b"i\n"); // İ≁i
+    diff_case_locale("U37", "en_US.utf8", &[s("-iF"), b"\xe2\x84\xaa"], b"k\n");
+    diff_case_locale("U38", "en_US.utf8", &[s("-iF"), b"\xc3\x9f"], b"s\n"); // ß≁ss
+    diff_case_locale("U39", "C.utf8", &[s("-iF"), b"\xc3\xa9"], b"\xc3\x89\n");
+    diff_case_locale("U40", "en_US.utf8", &[s("-iF"), b"aB"], b"AB\n"); // ASCII 基线
+    diff_case_locale("U41", "C", &[s("-iF"), b"\xc3\xa9"], b"\xc3\x89\n"); // C：字节比较不折叠
+    // —— -w 词构成 ——
+    diff_case_locale(
+        "U50",
+        "en_US.utf8",
+        &[s("-w"), b"\xc3\xa9"],
+        b"\xc3\xa9\xc3\xa9\n",
+    ); // éé rc1
+    diff_case_locale(
+        "U51",
+        "en_US.utf8",
+        &[s("-w"), b"\xc3\xa9"],
+        b" a \xc3\xa9 b\n",
+    ); // 空格界 rc0
+    diff_case_locale(
+        "U52",
+        "en_US.utf8",
+        &[s("-w"), b"\xe4\xb8\xad"],
+        b"\xe4\xb8\xad\xe4\xb8\xad\n",
+    ); // 中中 rc1
+    diff_case_locale(
+        "U53",
+        "en_US.utf8",
+        &[s("-w"), b"\xc2\xb2"],
+        b"\xc2\xb2\xc2\xb2\n",
+    ); // ²² rc0（² 非词）
+    diff_case_locale(
+        "U54",
+        "en_US.utf8",
+        &[s("-w"), b"\xc2\xb5"],
+        b"\xc2\xb5\xc2\xb5\n",
+    ); // µµ rc1
+    diff_case_locale(
+        "U55",
+        "en_US.utf8",
+        &[s("-w"), b"\xc3\x9f"],
+        b"\xc3\x9f\xc3\x9f\n",
+    ); // ßß rc1
+    diff_case_locale("U56", "en_US.utf8", &[s("-w"), b"x"], b"\xffx\n"); // 无效字节=非词界 → 命中+D15 消息
+    diff_case_locale("U57", "en_US.utf8", &[s("-w"), b""], b"\xc2\xb2\n"); // 零宽@有效边界 rc0
+    diff_case_locale("U58", "en_US.utf8", &[s("-w"), b""], b"\xe4\xb8\xad\n"); // 零宽@字符边界 rc1
+    diff_case_locale("U59", "en_US.utf8", &[s("-w"), b""], b"a\n"); // ASCII 零宽 rc1
+    diff_case_locale("U60", "C", &[s("-w"), b"\xc3\xa9"], b"\xc3\xa9\n"); // C：字节非词 → rc0
+    diff_case_locale(
+        "U61",
+        "C.utf8",
+        &[s("-w"), b"\xc3\xa9"],
+        b"\xc3\xa9\xc3\xa9\n",
+    ); // C.utf8 éé rc1
+    // —— D15 编码错误抑制+消息 ——
+    diff_case_locale("U70", "en_US.utf8", &[s("-E"), b"x"], b"x\xff\n"); // 抑制+消息 rc0
+    diff_case_locale("U71", "C.utf8", &[s("-E"), b"x"], b"x\xff\n");
+    diff_case_locale("U72", "C", &[s("-E"), b"x"], b"x\xff\n"); // C：原样输出无消息
+    diff_case_locale("U73", "en_US.utf8", &[s("-E"), b"x"], b"x\xff\nz\n"); // 好坏行交错：仅消息
+    diff_case_locale("U74", "en_US.utf8", &[s("-c"), s("-E"), b"x"], b"x\xff\n"); // 计数 1 无消息
+    diff_case_locale("U75", "en_US.utf8", &[s("-o"), s("-E"), b"x"], b"x\xff\n"); // 有效区间输出无消息
+    diff_case_locale(
+        "U76",
+        "en_US.utf8",
+        &[s("-F"), s("-o"), b"x\xff"],
+        b"x\xff\n",
+    ); // 坏区间 → 抑制+消息
+    diff_case_locale(
+        "U77",
+        "en_US.utf8",
+        &[s("-C1"), s("-H"), s("-e"), s("good")],
+        b"good\nx\xff\nmore\n",
+    ); // 坏 trailing 抑制
+    diff_case_locale(
+        "U78",
+        "en_US.utf8",
+        &[s("-C1"), s("-H"), s("-e"), s("good")],
+        b"good\nq\xff\nq2\ngood2\n",
+    ); // 坏 trailing 截断 + used 分隔符 + 下一组
+    diff_case_locale(
+        "U79",
+        "en_US.utf8",
+        &[s("-v"), s("-e"), b"y"],
+        b"x\xff\ny\n",
+    ); // -v 抑制+消息
+    diff_case_locale("U80", "en_US.utf8", &[s("-a"), s("-E"), b"x"], b"x\xff\n"); // -a：不检查
+    diff_case_locale("U81", "en_US.utf8", &[s("-q"), s("-E"), b"x"], b"x\xff\n"); // -q：静默 rc0
+    diff_case_locale("U82", "en_US.utf8", &[s("-l"), s("-E"), b"x"], b"x\xff\n"); // -l：名字无消息
+    diff_case_locale("U83", "en_US.utf8", &[s("-E"), b"z"], b"x\xff\n"); // 无候选 → rc1 静默
+    diff_case_locale("U84", "en_US.utf8", &[s("-I"), s("-E"), b"x"], b"x\xff\n"); // -I：rc0 静默无消息
+    diff_case_locale("U85", "en_US.utf8", &[s("-m1"), s("-E"), b"x"], b"x\xff\n"); // -m1：消息 rc0
+    diff_case_locale("U86", "en_US.utf8", &[s("-E"), b"x"], b"x\xc3\n"); // 行尾截断序列 → 抑制+消息
+    diff_case_locale(
+        "U87",
+        "en_US.utf8",
+        &[s("-o"), s("-E"), b"a|b"],
+        b"a\xffb\n",
+    ); // 有效区间 a+b 输出
+    diff_case_locale("U88", "en_US.utf8", &[s("-E"), b"a"], b"a\xffb\n"); // 命中+抑制+消息
+    // —— 字符类/区间（glibc ≡ GNU）——
+    diff_case_locale(
+        "U90",
+        "en_US.utf8",
+        &[s("-E"), b"[[:alnum:]]"],
+        b"\xe4\xb8\xad\n",
+    ); // 中∈alnum
+    diff_case_locale(
+        "U91",
+        "en_US.utf8",
+        &[s("-E"), b"[[:alnum:]]"],
+        b"\xc2\xb2\n",
+    ); // ²∉alnum
+    diff_case_locale("U92", "en_US.utf8", &[s("-E"), b"[.ch.]"], b"ch\n"); // 排序元素
+    diff_case_locale("U93", "en_US.utf8", &[s("-E"), b"[a-\xc3\xa9]"], b"a\n"); // 区间端点命中
+    diff_case_locale("U94", "en_US.utf8", &[s("-E"), b"[a-\xc3\xa9]"], b"z\n"); // 区间怪癖两侧一致 rc1
 }

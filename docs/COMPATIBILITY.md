@@ -33,7 +33,7 @@
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | **已处置**：实测模型落地（R1 窗口 98304 + R2 行级粘滞 + 段级计数 + `-I` 分模式覆盖 + 消息流），详见「二进制检测实测语义基线」；边界登记：`-w/-x` 段级、管道窗口时序（GNU 同）、GNU 版本差异 | 已处置（M3-T3） |
 | D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方曾 lossy 转换 | **已处置**：file_diag/bin_diag 改原始字节 write_all（名字/标签全链路字节精确；数据/前缀路径早已字节精确）；差分 non_utf8_diagnostic_names（N01–N08）验证。**同批发现修复**：长选项空格形式值参数被误作位置参数（parse_long 索引推进；N04 暴露）。边界登记：非 UTF-8 argv[0] 前缀仍 lossy（极罕见，未修） | 已处置（M3-T5） |
 | D14 | Linux | `2>&1` 合并捕获时 stdout/stderr 顺序：GNU 保持处理顺序（stderr 无缓冲、诊断前刷新 stdout）；本方 BufWriter 延迟刷新（合并序=全部 stdout 后全部 stderr） | **已处置**：每条诊断写前刷新 stdout、写后立即刷新 stderr（diag/file_diag/bin_diag 统一）；差分 traversal_merged_stream_order 合并字节一致 | 已处置（M3-T1/T2 同批） |
-| D15 | Linux | UTF-8 locale 下含非法编码字节的记录：GNU 按输出模式分路径——单 token 模式（`a`/`.`/`[ab]`/`\w`）经快速路径命中（行模式抑制+消息+rc0、`-c` 计数、`-l/-L/-q` 原始选中）；`-o` 对全部模式经分段/惰性跳过产出区间（`a\|b` 于 `a\xffb` → `a`+`b` 两区间、偏移跳过非法字节）；`-c`/行模式对多 token 模式（`a\|b`/`(a)`/`a?` 等）不命中（rc1）。PCRE2-UTF 本身对非法主语恒错误（rc=-23 非法字节 / -8 截断序列——真值矩阵实测）。本方当前对非法主语一律无匹配（负 rc → None），与 GNU 的 `-c`/行模式多 token 行为一致、与单 token 快速路径及 `-o` 分段行为不一致 | 登记（探测数据完整存档：模式形状矩阵 × 主语矩阵 + PCRE2 真值矩阵，见会话记录与「-P PCRE2 实测语义基线」15/16）；完整对齐需建模 GNU 内部分路径，归 M4-T2（locale 全组）处置；C locale 不受影响（无编码检查，两侧一致） | M4-T2 |
+| D15 | Linux | UTF-8 locale 下含非法编码字节的记录：GNU 按输出模式分路径——单 token 模式（`a`/`.`/`[ab]`/`\w`）经快速路径命中（行模式抑制+消息+rc0、`-c` 计数、`-l/-L/-q` 原始选中）；`-o` 对全部模式经分段/惰性跳过产出区间（`a\|b` 于 `a\xffb` → `a`+`b` 两区间、偏移跳过非法字节）；`-c`/行模式对多 token 模式（`a\|b`/`(a)`/`a?` 等）不命中（rc1）。PCRE2-UTF 本身对非法主语恒错误（rc=-23 非法字节 / -8 截断序列——真值矩阵实测） | **已处置**（M4-T2）：旧登记「多 token 模式不命中」系早期探针夹具字节错误所致误判——复测锁定 glibc 与 GNU 在**全部形状**（单/多 token、`-o`/`-c`/行/`-v`/`-C` 上下文）矩阵一致：命中判定走正常匹配（`a\|b` 于 `a\xffb` 命中），抑制/消息层按输出路径分型——行模式抑制输出+EOF 消息、`-o` 逐区间检查（坏区间整行区间放弃、有效区间照发）、`-c` 计数不受影响、`-l/-q/-I` 无消息、`-a`/C locale 不检查。上下文粘滞语义（坏行截断 trailing、`used` 分隔符规则）同批落地。详见「locale 与 Unicode 实测语义基线」；差分 U70–U88 + context 单测（drive_bad）验证。**边界登记**：`-m`×编码组合的病态路径（limit_reached 分支未建模粘滞）；GNU 内部分路径谓词不可观测（行为级锁定） | 已处置（M4-T2） |
 | D16 | Linux | ERE 锚后段族病理边缘：(1) 未探测的链式组合——锚 ε 移除后再随操作符/花括号（`x${0}*y`）、双锚链溢出（`x$$${32768}y`）、操作符链后随花括号（`x$*{2}y`）等，stage-2 dfa.c closure 细节未逐一探测，本方按「链状态延续」规则近似；(2) `-o`/`-b` 区间在锚后段族走 GNU stage-1 文案（剥离操作符/`{` 后解析余部），与本方选择语义分叉（同 D4 前导族登记）；(3) GNU 大区间展开缓慢（`a{2,32767}` 树展开超差分 harness 10s 超时——两端行为手动核对一致 rc0 命中，非差异） | 登记；核心族已探测修复并差分固化（B57–B85、单测 normalize_ere_anchor_segment_family）；未探测组合待 M4-T4 模糊测试复核 | M4-T3 登记 / M4-T4 复核 |
 
 ## 行为矩阵
@@ -58,8 +58,8 @@
 | 匹配 | `-E` ERE、最左最长（`a\|ab` 于 `ab` → `ab`）；花括号/操作符两阶段管线（前导有效区间警告+退化、无效字面量化、非前导 stage-1 分类、锚后段族 ε/保留锚、溢出小写错误、`{0}` 退化移除前件） | GNU 一致（dfa.c/regcomp.c 源码核对 + 探测矩阵；边界 D4/D16） | T10,M12,B01–B90,engine 单测 | L-DONE | VERIFY |
 | 匹配 | `-F` 固定串、同起始最长优先 | GNU 一致 | T03,M09 | L-DONE | VERIFY |
 | 匹配 | `-v`、`-x`（覆盖语义=最左匹配覆盖整行，交替模式实测一致）、空模式 | GNU 一致 | T04,T05,M01,M03,M11 | L-DONE | VERIFY |
-| 匹配 | `-w`：最左「边界有效」搜索（非事后检查）；零宽恒不中；词字符=C locale alnum+`_` | GNU 一致 | W01–W06 | L-DONE | VERIFY（UTF-8 词构成 M4-T2） |
-| 匹配 | `-i`：正则路径 REG_ICASE（glibc UTF-8 折叠已探测一致）；固定串路径 ASCII 折叠（非 Unicode 折叠 D-待 M4-T2） | 部分一致 | M08,runner 单测 | L-DONE(ASCII)/VERIFY(UTF-8 -F) | VERIFY |
+| 匹配 | `-w`：最左「边界有效」搜索（非事后检查）；**词构成=locale 感知**（多字节 locale：iswalnum+`_`——é/中/µ/ß/ñ 词、²/½/₀ 非、无效字节非词；单字节 locale 逐字节）；**零宽候选须字符边界对齐**（GNU DFA 字符对齐：`-w ''` 于 "²" rc0、"中" rc1、"a" rc1；零宽不计入 `-o`） | GNU 一致（probeL2/L4/L5 + U50–U61） | W01–W06,U50–U61,engine/uni 单测 | L-DONE | VERIFY |
+| 匹配 | `-i`：正则路径 REG_ICASE ≡ GNU counterpart 集（uc/lc/lonesome 19 字符表——é~É、ı~i、ſ~s、µ~Μ/μ、ς~σ 折叠；İ/kelvin/ß 不折叠——两侧一致）；固定串路径 **-iF Unicode 折叠已对齐**（GNU chars 模式模式判据：单字节字符全对应集 ASCII → 字节路径；多字节字符无对应集 → 字节路径；否则字符级 fold_set） | GNU 一致（probeL3/L4 + U10–U41） | M08,U10–U41,fixed/uni 单测 | L-DONE | VERIFY |
 | 输入 | stdin、显式 `-`、重复 `-`（第二次 EOF）、单/多文件、空文件、末行无换行（补 `\n`）、CRLF（CR 属记录） | GNU 一致 | T16,I01–I05 | L-DONE | VERIFY |
 | 输入 | `-z` NUL 分隔；输出终止符=记录分隔符（未尾记录也补）；`-z -n` 行号=记录号 | GNU 一致 | T14,I10,I11 | L-DONE | VERIFY |
 | 输入 | 非法 UTF-8/非 UTF-8 路径：参数与数据按字节（OsStr 全链路）；诊断名原始字节（D13 已处置；argv[0] 前缀 lossy 登记） | GNU 一致 | I14,差分 N 组 | L-DONE | VERIFY |
@@ -76,8 +76,9 @@
 | 遍历 | `-r -R -d -D --include --exclude --exclude-from --exclude-dir`、链接/环/断链/权限 | **已对齐**：流式展开 + `-d/-r/-R` 后者优先 + basename 过滤 + 环检测（详见「目录遍历实测语义基线」；D14 同批处置） | 差分 traversal_* 组 + traverse 单测 | L-DONE | VERIFY |
 | 二进制 | `-a -I -U --binary-files=`、检测启发式、消息流 | **已对齐**（D12 已处置）：窗口 98304 + 行级粘滞 + 段级计数 + `-I` 分模式覆盖；`-U` 遗留无效果保持 | 差分 B/W/R/S 组 + cli | L-DONE | VERIFY |
 | `-z`/`-Z`/`-U` 平台差异 | GNU `-Z`=--null；Apple `-Z`=gzip 输入；GNU `-U`=遗留 | 平台分别断言 | — | Linux 侧 DONE（`-Z`/`-U` 实测） | VERIFY（Apple `-Z` 语义待测） |
-| `-P` PCRE | 参照支持（PCRE2 10.46） | **已对齐**（D2 已处置：dlopen 策略）：左端优先、单模式计数检查、`-x` 锚定覆盖、UTF 模式随 locale、错误文案=pcre2 原文；非法编码记录差异 D15 登记 | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE（D15 边界） | VERIFY（Apple 是否支持待测） |
-| locale | LC_ALL=C 字节语义；UTF-8 locale 基础（REG_ICASE 折叠、setlocale 接线） | 部分 | runner 单测（C） | L-DONE(C)/VERIFY(UTF-8 全组) | VERIFY |
+| `-P` PCRE | 参照支持（PCRE2 10.46） | **已对齐**（D2 已处置：dlopen 策略）：左端优先、单模式计数检查、`-x` 锚定覆盖、UTF 模式随 locale、错误文案=pcre2 原文；非法主语 rc1 静默两侧一致（D15 已处置）；CASELESS+UTF 无 UCP 仍折叠 é~É（U08 复测纠正旧注） | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE | VERIFY（Apple 是否支持待测） |
+| locale | LC_ALL=C 字节语义；UTF-8 locale 全组（折叠、`-w` 词构成、D15 编码错误抑制/消息、上下文粘滞） | **已对齐**（M4-T2，详见「locale 与 Unicode 实测语义基线」） | 差分 U01–U94 + context/fixed/uni/engine 单测 | L-DONE | VERIFY |
+| 输出 | 编码错误行抑制+EOF `{prog}: {name}: binary file matches`（仅 Binary 模式；`-q/-c/-l` 不置位、`-I` 无消息、`-a`/C locale 不检查；上下文坏行粘滞截断+`used` 分隔符） | GNU 一致（probeL5 + U70–U88） | U70–U88,context 单测 | L-DONE | VERIFY |
 | 环境 | GREP_OPTIONS 被 GNU 3.11 忽略（实测）；TERM=dumb 无色；POSIXLY_CORRECT 生效 | GNU 一致 | 差分环境隔离 | L-DONE | VERIFY |
 | 信号/管道 | SIGPIPE 默认处置（141）；stdout 写失败 → 一次性写错误诊断 + rc2（`-s` 不抑制）；stderr 失败忽略 | **已对齐**（D11 已处置）：main.rs 恢复默认处置 + runner 写错误诊断/末尾刷新语义 | 差分（关闭管道、/dev/full ×2） | L-DONE | VERIFY |
 | 帮助/版本 | 如实报告已实现功能+本项目身份（有意不冒充 GNU 全文，D10） | 有意差异 | lib 单测 | DONE(有意) | VERIFY |
@@ -261,22 +262,19 @@ M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记�
     冲突在解析层报错（E 组同型）。
 14. **NUL 内嵌模式**：PCRE2 长度传递可编译（GNU `-f` 字节语义一致；
     runner 单测覆盖）。
-15. **非法编码记录（D15 登记，本方未对齐）**：UTF-8 locale 下含非法字节的
+15. **非法编码记录（D15 已处置，M4-T2）**：UTF-8 locale 下含非法字节的
     记录——PCRE2-UTF 真值矩阵：恒错误（rc=-23 非法字节 / -8 截断序列，
-    与模式无关）。GNU 实测分路径：`-o` 对全部模式产出区间（分段/惰性跳过
-    语义：`a.b` 于 `a\xffb` 不中、`a|b` 中 `a`+`b`、偏移跳过非法字节）；
-    `-c`/行模式/`-l/-L/-q` 仅单 token 模式（`a`/`.`/`[ab]`/`\w`）命中
-    （行模式抑制+消息+rc0），多 token 模式（`a|b`/`(a)`/`a?`/`a|`/`x|a`/
-    `|a`）不中（rc1）；`-I` 下单 token 仍选中（rc0）且抑制输出、无消息；
-    `-s` 不抑制消息；`-z` 下编码检查仍生效（消息+rc0）；`-a` 禁用（原样
-    输出）；消息名=输入名（文件真实路径）；每输入一次、事件行（matched||
-    sel）触发。本方当前：负 rc → 无匹配（与 GNU `-c`/行模式多 token 一致，
-    与单 token 快速路径及 `-o` 分段不一致）；C locale 不受影响（无编码
-    检查，两侧全一致）。
-16. **登记边界**：GNU 内部分路径机制未逆向（快速路径谓词/分段实现）；
-    `-m`+非法记录组合未探测；其他 UTF-8 变体 codeset 假定同 "UTF-8"；
-    非 UTF 多字节 locale（如 Shift-JIS）不可本机探测；macOS（Apple grep）
-    `-P` 支持与否待测。
+    与模式无关）→ 本方 `-P` 路径 rc1 静默。**GNU 侧复测纠正**：旧记录
+    「多 token 模式不命中（rc1）」系早期探针夹具字节错误所致误判——
+    probeL1–L5 锁定 GNU 对全部形状一致命中（`a|b`/`(a)`/`a?` 于
+    `a\xffb` 均 rc0+抑制+消息）；glibc REGEXEC 与 GNU 全矩阵等价
+    （单 token 快速路径命中 ≡ 正常匹配+抑制层）。`-P` 两侧一致 rc1
+    静默（GNU -P 亦走 PCRE2 负 rc → 无命中）。详见「locale 与 Unicode
+    实测语义基线」。
+16. **登记边界**：`-m`+非法记录组合的病态路径未建模（limit_reached
+    分支粘滞）；其他 UTF-8 变体 codeset 假定同 "UTF-8"；非 UTF 多字节
+    locale（如 Shift-JIS）不可本机探测；macOS（Apple grep）`-P` 支持
+    与否待测。
 
 ## ERE 花括号/操作符与参数解析实测语义基线（GNU grep 3.11，2026-12-22 探测批次 probe1–probe9 + 源码核对 dfa.c/regcomp.c/dfasearch.c/argmatch.c/quotearg.c/grep.c）
 
@@ -450,3 +448,82 @@ M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记�
    模式计数检查先于编译错误（保持，`-P -e x( -e y[` → 计数错误）。
 9. **NUL 模式**：GNU `-f` 文件 NUL 模式正常处理（rc0/1）；本方报
    NulInPattern（D6 另行处置；前缀格式适用）。
+
+## locale 与 Unicode 实测语义基线（GNU grep 3.11，2026-12-22/23 探测批次 probeL1–L5 + 补测约 170 点；源码核对 localeinfo.c/dfa.c/grep.c）
+
+1. **locale 机制**：`setlocale(LC_ALL, "")` 接线（差分两侧同 `LC_ALL`
+   子进程环境）；多字节判定 = `MB_CUR_MAX > 1`（localeinfo.c:89）。本机
+   可用 locale：C、C.utf8、en_US.utf8、POSIX；测试默认 LC_ALL=C。
+2. **-i 正则路径折叠矩阵**（glibc REG_ICASE ≡ GNU counterpart 集，
+   probeL3/L4 全矩阵）：é~É、ı~i、ſ~s、µ~Μ/μ、ς~σ 折叠（rc0）；İ≁i、
+   K(kelvin)≁k、ß≁s 不折叠（rc1，折叠不对称）；C.utf8 与 en_US.utf8
+   一致；C locale 字节比较不折叠。GNU 算法（localeinfo.c:132
+   case_folded_counterparts）：uc=towupper(c)、lc=towlower(uc)；uc≠c 则
+   收 uc；lc≠uc∧lc≠c∧towupper(lc)==uc 则收 lc；lonesome 表 19 字符
+   （0x00B5/0x0131/0x017F/0x01C5/0x01C8/0x01CB/0x01F2/0x0345/0x03C2/
+   0x03D0/0x03D1/0x03D5/0x03D6/0x03F0/0x03F1/0x03F2/0x03F5/0x1E9B/
+   0x1FBE）逐个判定收录。本方 `uni::folded_counterparts` 逐行镜像，
+   经 C 垫片 towupper/towlower 取同 libc 表。
+3. **-iF 固定串路径**（GNU fgrep_icase 机制 grep.c:2240-2340）：模式
+   判据 `fgrep_icase_charlen`——单字节字符且全部 counterpart 为单字节
+   → 字节路径（ASCII 折叠）；多字节字符且**无任何** counterpart → 字节
+   路径（toupper 字节稳定性近似，登记）；否则 → 字符级 DFA。本方
+   `engine::fixed::CompiledPat` 镜像：`len==1 → counterparts 全 <0x80`
+   走 Bytes；`len>1 → counterparts 空`走 Bytes；否则 Chars（`fold_set`
+   逐字符）。实测：é/É、ı/i、ſ/s、µ/Μ、ς/σ 折叠；İ、kelvin、ß 不折叠；
+   C locale 不折叠（U30–U41）。
+4. **-w 词构成**（GNU dfa.c:156/831：iswalnum + `_`；sbctowc 无效 →
+   非词）：en_US.utf8 实测 é/中/µ/ß/ñ/Ⅷ/ı/İ/ſ/K/ς/Σ 为词构成字符，
+   ²/½/₀ 非；无效字节非词（`-w x` 于 "\xffx" 命中+D15 消息，U56）；
+   单字节 locale 逐字节（C：≥0x80 非词 → `-w é` 于 "é" rc0，U60）。
+   glibc iswalnum 数据与 GNU 一致（wcd 探针 15 码点全等）。
+5. **-w 零宽与字符边界对齐**：GNU DFA 字符对齐——空模式候选仅在
+   字符边界且边界有效处命中：`-w ''` 于 "²\n" rc0（² 非词构成 →
+   两侧边界有效）、"中\n" rc1（词构成）、"a\n" rc1；中缝字节位置候选
+   拒绝（本方 `uni::is_char_boundary`：回扫 lead 字节+前向解码恰止于
+   pos；非零宽有效模式不可能起于中缝——lead ≥0xC0 与延续字节 0x80-0xBF
+   不相交；无效字节 BACKREF 模式两侧字节级一致）。零宽计入选择（rc0）
+   但 `-o` 不输出（word_all 过滤，推进 start+1——T11 规则）。旧断言
+   「零宽恒不满足」系 ASCII 文件特例，probeL2/L5 修正。
+6. **D15 编码错误模型**（命中判定与抑制/消息分层）：
+   - 判定：mbrtowc/imbrlen 扫描（EILSEQ/EINVAL，含行尾截断序列
+     "x\xc3\n" → 非法）；本方垫片 `grs_line_valid` 带 `MB_CUR_MAX<=1`
+     门 → C locale 恒合法。**C locale 不检查以实测行为为准**：GNU 3.11
+     源码 unibyte_mask 分析暗示 C locale 检查生效，但安装二进制实测
+     C locale 原样输出无消息——观测行为优先于源码推断。
+   - 抑制：选中且编码非法 → 行模式抑制整行输出；`-o` 逐区间检查
+     （`print_line_head` 只看 match span——grep.c:1245-1251：坏 span →
+     该行全部区间放弃；有效 span 照发，U75/U76/U87）。
+   - 消息：该输入全部 stdout 之后（EOF 时机）stderr
+     `{prog}: {name}: binary file matches`；仅 Binary 模式；`-q/-c/-l`
+     不置位；`-I` 无消息；`-a`/Text 不检查；`-s` 不抑制；NUL+编码文件
+     → 单条消息（共享 bin_msg）；多文件 → 每文件一条；stdin →
+     `(standard input)`。
+   - rc：经选中贡献（坏命中行 → rc0）；`-c` 计数不受影响（无消息）。
+   - **上下文粘滞语义**（GNU prline/prpending 内部，grep.c:1296-1396）：
+     坏 trailing 行 → Context action 抑制+置位、cursor 粘滞（lastout
+     不更新）、该组全部后续 trailing 行丢弃（推入 pending 窗口）；坏
+     match 行 → 无 Match action、lastout 粘滞；下一组分隔符经陈旧
+     lastout（`s_start > lastout+1`）或 `used` 标志（首组全抑制时
+     lastout=0 → `p != lastout` 恒真 → 分隔符照发）；坏 leading 行 →
+     发射时快照检查（p.bytes），调用方推进（无粘滞）。本方
+     `context.rs` stalled/used 状态镜像（drive_bad 单测 4 例 + U77/U78）。
+   - 命中级矩阵（GNU ≡ glibc 全形状）：`a`/`a|b`/`.`/`[ab]`/`\w`/`b`/
+     `^a` 于 "a\xffb" → rc0+抑制+消息；`ab`/`a.b`/`a$` → rc1；`-c` →
+     "1"；`-o 'a|b'` → 区间 a+b。旧登记「多 token 不命中」系探针夹具
+     字节错误误判，已纠正。
+   - `-P` 路径：PCRE2 负 rc → 无命中 → rc1 静默；GNU -P 同走 PCRE2 →
+     两侧一致（U04 保持）。
+7. **-P 折叠**：CASELESS+UTF（无 UCP）下 é~É 折叠（GNU ≡ 本方 rc0——
+   PCRE2 UTF 模式 caseless 无需 UCP；U08 旧注「GNU 实测 rc1」系夹具
+   字节错误误判，probeL3 复核纠正）；`\w` 属性类仍 ASCII-only（U02/
+   U06：é 不匹配 `\w`，GNU 同）。
+8. **字符类/区间**：`[[:alnum:]]` 中∈（rc0）/²∉（rc1）；`[.ch.]` 排序
+   元素命中 ch；`[a-é]` 多字节端点区间怪癖——端点 a/é 命中（rc0）而
+   区间内 z 不命中（rc1）**两侧一致**（GNU dfa known_bracket_exp=false →
+   BACKREF 路径，机制未完全阐明；一致性锁定 U93/U94）。
+9. **登记边界**：toupper 字节稳定性对「多字节无 counterpart 字符」未
+   建模（GNU bm 字节路径近似；C/UTF-8 系恒等，exotic locale 未探测）；
+   `-m`×编码组合病态路径（limit_reached 分支未建模粘滞）；GNU 内部
+   快速路径谓词不可观测（行为级锁定）；非 UTF 多字节 locale（如
+   Shift-JIS）不可本机探测；macOS（Apple grep）locale 行为全部 VERIFY。

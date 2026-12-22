@@ -42,7 +42,7 @@ DONE 仅在该任务目标平台证据齐备时授予。
 | M2-T7 | 上下文（组分隔/合并/间隙、`-v`/`-o`/`-m` 交互、文件边界、数字溢出防护） | 高 | M2-T1 | T13/C01–C20 + context 单测 | 差分+单测 | L-DONE |
 | M2-T8 | `-m`（按输入计、`-m0` 短路、上下文窗口交互、非法值） | 中 | M1-T2 | T15/C09–C12/I12/I13/E07/E12 | 差分 | L-DONE |
 | M2-T9 | `-l/-L`（早停、零中发名、`-Z`、混合文件） | 中 | M1-T7 | P05/P06/I13 | 差分 | L-DONE |
-| M2-T10 | `-w`（边界搜索语义）DONE；`-i`：正则路径 REG_ICASE 一致，固定串 ASCII 折叠（Unicode 折叠→M4-T2） | 中 | M1-T3 | W01–W06/M08 | 差分+单测 | L-DONE(-w) / L-DONE(ASCII -i)，UTF-8 -F 折叠 TODO |
+| M2-T10 | `-w`（边界搜索语义）DONE；`-i`：正则路径 REG_ICASE 一致，固定串 ASCII 折叠（Unicode 折叠已随 M4-T2 落地） | 中 | M1-T3 | W01–W06/M08 | 差分+单测 | L-DONE |
 | M2-T11 | 输出缓冲、EPIPE/SIGPIPE 对齐（D11）、`--line-buffered` 效果 | 中 | M2-T1 | 关闭读端管道 + /dev/full + stderr 满差分 | 差分（已补 3 例） | L-DONE（SIGPIPE 恢复默认处置两侧实测 141；写错误一次性诊断+rc2、`-s` 不抑制、stderr 失败忽略均实测；`--line-buffered` 每行刷新已接线，缓冲效果不属字节级差分） |
 | M2-T12 | 颜色（TTY 检测、GREP_COLORS、`--color` 效果与非法值全复现） | 低 | M2-T6 | 伪终端差分 | 差分（待补） | TODO（解析已就位，效果未实现） |
 
@@ -62,8 +62,8 @@ DONE 仅在该任务目标平台证据齐备时授予。
 
 | ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| M4-T1 | `-P` PCRE2 依赖策略（CI libpcre2-dev / 构建探测 / 动态加载三选一）+ 实现；缺失时明确报错 | 高 | M1-T4 | 不静默降级；PCRE2 10.46 差分 | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE（D2 处置：dlopen `libpcre2-8.so.0` + 手写 extern + 选项位经验识别；左端优先/单模式计数/`-x` 锚定覆盖/UTF 随 locale/错误文案=pcre2 原文；边界：D15 非法编码记录归 M4-T2） |
-| M4-T2 | locale 全组：UTF-8 字符类/区间、`-i` Unicode 折叠（固定串路径与 PCRE CASELESS+UCP 评估）、`-w` Unicode 词构成、`LC_COLLATE`、**D15 非法编码记录分路径建模** | 中 | M2-T10 | UTF-8 locale 差分组（U 组已就位） | 差分（U 组扩展） | TODO（D15 探测数据已存档） |
+| M4-T1 | `-P` PCRE2 依赖策略（CI libpcre2-dev / 构建探测 / 动态加载三选一）+ 实现；缺失时明确报错 | 高 | M1-T4 | 不静默降级；PCRE2 10.46 差分 | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE（D2 处置：dlopen `libpcre2-8.so.0` + 手写 extern + 选项位经验识别；左端优先/单模式计数/`-x` 锚定覆盖/UTF 随 locale/错误文案=pcre2 原文；边界：D15 已随 M4-T2 处置——`-P` 路径 GNU ≡ 本方（PCRE2 负 rc → rc1 静默两侧一致）） |
+| M4-T2 | locale 全组：UTF-8 字符类/区间、`-i` Unicode 折叠（固定串路径与 PCRE CASELESS+UCP 评估）、`-w` Unicode 词构成、`LC_COLLATE`、**D15 非法编码记录分路径建模** | 中 | M2-T10 | UTF-8 locale 差分组（U 组已就位） | 差分（U 组扩展） | **L-DONE**（D15 已处置：命中判定 glibc≡GNU 全形状矩阵（旧「多 token 不命中」系探针夹具误判已纠正）；抑制/消息分层落地——行模式抑制+EOF `{prog}: {name}: binary file matches`、`-o` 逐区间、`-c` 计数不变、`-q/-c/-l` 无消息、`-I` 无消息、`-a`/C locale 不检查（MB_CUR_MAX≤1 门）；上下文粘滞 stalled/used 语义镜像 GNU prline/prpending；`-iF` Unicode 折叠（GNU fgrep_icase_charlen 判据 + counterpart 集镜像含 lonesome 19 表）；`-w` locale 词构成（iswalnum+`_`、无效字节非词）+ 零宽字符边界对齐；字符类/区间 glibc≡GNU（`[a-é]` 端点怪癖两侧一致）；PCRE CASELESS+UTF 无 UCP 仍折叠 é~É（U08 旧注纠正）；探测 probeL1–L5 ~155 点+补测固化「locale 与 Unicode 实测语义基线」9 条；差分 U01–U94 + context drive_bad 4 例 + fixed/uni/engine 单测；边界：toupper 字节稳定性近似、`-m`×编码病态、GNU 内部谓词不可观测） |
 | M4-T3 | 选项交互全表复核 + 语法边缘归一化（D4 未配对 `{`、D8 长选项缩写、`*` 在组内等） | 中 | M2-* | 手册条目逐项映射 | 差分 B/A/DA 组 + engine/args 单测 | L-DONE（D4/D7/D8 处置：`engine::normalize_ere` 两阶段管线模型（前导/非前导花括号、操作符链、锚后段族 ε/保留锚/退化、溢出小写错误）+ 模式去重 + getopt_long 缩写全规则（等价类/歧义消息/resolved-name/-u 警告）+ `-d` argmatch 与 locale quotearg；边界登记 D9 范围扩展（包装格式/`-f` 前缀/多错误发射）与 D16（锚后病理链式组合、`-o`/`-b` 分叉、大区间展开慢）；macOS VERIFY） |
 | M4-T4 | 差分扩充：重定向/伪终端/关闭读端、超长记录、属性与模糊测试（固定种子、最小失败转回归） | 中 | M1-T8 | 用例数增长、种子固定 | tests/ | 部分（基建+~120 用例已就位；模糊/属性 TODO） |
 | M4-T5 | 错误文案对齐（D9：regerror 码→GNU 文案映射；二进制消息 M3 联动） | 低 | M1-T7 | 差分 stderr 断言 | 差分 RX 组 + 单测 | **L-DONE**（D9 已处置：glibc regerror 与 GNU bundled 表逐码 0–16 字节一致（C 探针全表核对）→ 无映射表、包装移除改裸 `{prog}: {msg}`；全部错误按模式序发射后 exit(2)（stage-2 警告/too-big 全不发、`-s`/`-q` 不抑制）；`-f` 来源 `{文件}:{行号}: ` 前缀（去重保留首现 origin、`-f -` → `-`、`-P` 无前缀——实测）；BRE 归一化 `normalize_bre` 消除 GNU 清除 INVALID_DUP 分叉：F1 段首 `\{` 字面量化、F2 连续重复 `\(`…`\)` 包裹（须转义形式——裸括号教训已固化探测）、F3 深度 0 `\)` 消息修正；RX01–RX61 差分 + engine/posix 单测；边界：NUL 模式 D6 另行、非 UTF-8 前缀 lossy、大区间 GNU 缓慢 D16(3)） |

@@ -87,3 +87,98 @@ size_t grs_re_error(grs_re *re, int code, char *buf, size_t bufsize) {
     }
     return regerror(code, re == NULL ? NULL : &re->re, buf, bufsize);
 }
+/* ---------------------------------------------------------------------------
+ * M4-T2：locale/Unicode 辅助（词构成、大小写折叠、编码校验）。
+ * 语义对齐 GNU grep 3.11 源码：lib/dfa.c buf_has_encoding_errors
+ * （imbrlen 任意负返回即编码错）、lib/localeinfo.c case_folded_counterparts
+ * （towupper/towlower）；全部经 libc locale 接口（进程 setlocale 已在
+ * 启动时接线，库层不改变全局状态）。
+ * ------------------------------------------------------------------------- */
+#include <wchar.h>
+#include <wctype.h>
+#include <string.h>
+
+/* 整段编码校验：GNU buf_has_encoding_errors 语义——imbrlen 序列中任一
+ * 负返回（EILSEQ 非法序列 / EINVAL 截断）即整体为编码错误。
+ * **单字节 locale（MB_CUR_MAX == 1）恒有效**——GNU 实测：C locale 下
+ * ≥0x80 行原样发出、无消息（unibyte 路径不检查；en_US.utf8/C.utf8 下
+ * 同字节触发抑制+消息，probeL5 实测）。
+ * 返回 1 = 全部有效；0 = 存在编码错误。 */
+int grs_line_valid(const char *buf, size_t len) {
+    mbstate_t st;
+    size_t off = 0;
+    if (buf == NULL || len == 0) {
+        return 1;
+    }
+    if (MB_CUR_MAX <= 1) {
+        return 1;
+    }
+    memset(&st, 0, sizeof st);
+    while (off < len) {
+        wchar_t wc;
+        size_t n = mbrtowc(&wc, buf + off, len - off, &st);
+        if (n == (size_t) -1 || n == (size_t) -2) {
+            return 0;
+        }
+        if (n == 0) {
+            /* 移位状态完成（UTF-8 系不会发生；防御性前进避免死循环） */
+            off += 1;
+            continue;
+        }
+        off += n;
+    }
+    return 1;
+}
+
+/* 字符词构成判定（GNU dfa.c「Word-constituent characters are those that
+ * satisfy iswalnum, plus '_'」；编码错误 → 0 非词）。s/n 为字符起始字节
+ * 段（n 可大于字符实际长度——mbrtowc 只解码首字符）。
+ * 返回 1 = 词构成；0 = 非词或非法编码。 */
+int grs_char_word(const char *s, size_t n) {
+    mbstate_t st;
+    wchar_t wc;
+    size_t r;
+    if (s == NULL || n == 0) {
+        return 0;
+    }
+    memset(&st, 0, sizeof st);
+    r = mbrtowc(&wc, s, n, &st);
+    if (r == (size_t) -1 || r == (size_t) -2 || r == 0) {
+        return 0;
+    }
+    return (iswalnum(wc) || wc == L'_') ? 1 : 0;
+}
+
+/* 当前 locale 是否多字节（MB_CUR_MAX > 1）。词构成/折叠的路径选择用：
+ * 单字节 locale 下 GNU unibyte 路径逐字节判定（与本方逐字节等价）。 */
+int grs_locale_multibyte(void) {
+    return MB_CUR_MAX > 1 ? 1 : 0;
+}
+
+/* 大小写折叠原语（GNU case_folded_counterparts 用 towupper/towlower；
+ * lonesome 表与组合算法在 Rust 侧 uni.rs，源码数据一致）。
+ * 入参/返回为码点（int，WEOF=-1 原样透传语义由调用方保证）。 */
+int grs_towupper(int c) { return (int) towupper((wint_t) c); }
+int grs_towlower(int c) { return (int) towlower((wint_t) c); }
+
+/* 解码首字符：*wc_out 收码点、*len_out 收字节长度。
+ * 返回 0 = 成功；-1 = 非法序列（EILSEQ）；-2 = 截断/不完整（EINVAL）。 */
+int grs_wc_at(const char *s, size_t n, int *wc_out, size_t *len_out) {
+    mbstate_t st;
+    wchar_t wc;
+    size_t r;
+    if (s == NULL || n == 0) {
+        return -2;
+    }
+    memset(&st, 0, sizeof st);
+    r = mbrtowc(&wc, s, n, &st);
+    if (r == (size_t) -1) {
+        return -1;
+    }
+    if (r == (size_t) -2 || r == 0) {
+        return -2;
+    }
+    *wc_out = (int) wc;
+    *len_out = r;
+    return 0;
+}
