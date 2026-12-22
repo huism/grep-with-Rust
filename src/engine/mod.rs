@@ -255,6 +255,17 @@ pub(crate) fn class_end(p: &[u8], start: usize) -> usize {
     p.len()
 }
 
+/// D16 锚链：降序应用删除标记（`Vec::remove` 位移安全）、清标记。标记位置
+/// 可能因中途 truncate（花括号路径）失效——`p < out.len()` 守卫跳过。
+fn flush_anchor_dels(out: &mut Vec<u8>, dels: &mut Vec<usize>) {
+    dels.sort_unstable();
+    while let Some(p) = dels.pop() {
+        if p < out.len() {
+            out.remove(p);
+        }
+    }
+}
+
 /// ERE 前导操作符/花括号归一化扫描（GNU 实测两阶段管线处置，差异 D4/D7）。
 ///
 /// - 前导（laststart）操作符 `*` `+` `?`：各发一条警告后剥离（GNU 退化
@@ -275,9 +286,13 @@ pub(crate) fn class_end(p: &[u8], start: usize) -> usize {
 ///   RE_CONTEXT_INVALID_OPS，故无 stage-1 错误——glibc REG_EXTENDED 保留
 ///   该位会报 BADRPT，必须由本扫描消除）；选择语义由 stage-2 决定
 ///   （GNU grep 3.11 实测）：
-///   - 操作符链含 `*`/`?` → 零宽断言重复 ≡ ε → **移除锚字节**（`x$*y`
-///     ≡ "xy"、`^*x` ≡ "x" 任意处；警告仅在 laststart 时发）；链全 `+`
-///     → ≡ 锚本身（`x$+y` 中 y 在行尾后 → 永不匹配；`x$+` ≡ "x" 行尾）。
+///   - 操作符链含 `*`/`?` → 零宽断言重复 ≡ ε → **标记操作数锚删除**
+///     （`x$*y` ≡ "xy"、`^*x` ≡ "x" 任意处；警告仅在 laststart 时发）；
+///     链全 `+` → ≡ 锚本身（`x$+y` 中 y 在行尾后 → 永不匹配；`x$+` ≡ "x"
+///     行尾）。**多锚链**（D16(1) 细化——GNU postfix 操作数语义实测）：
+///     每个 `*`/`?` 绑定最近未消费锚（同锚多算子传递、交错链各自绑定）——
+///     `x$$*y` rc1（仅删末锚、首锚 firing）、`x$**y` rc0、`x$$**y` rc1、
+///     `x$$$*y` rc1、`x$+*y` rc0、`x^*^*y` rc0、`^^?y` rc0+警告（首锚保留）。
 ///   - `{...}`：无效 → 字面量化 `\{`（断链）；有效且溢出 → `too_big`
 ///     （dfa.c 检查无条件；laststart 假 → 无警告、runner 发小写错误）；
 ///     minrep==0 → ε 移除锚（`x${0}y` ≡ "xy"）；minrep≥1 → 剥离花括号
@@ -320,19 +335,39 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
     let mut laststart = true;
     // 锚后段（at_seg）：末位 token 为 `^`/`$` 锚、或锚后链中已剥离的操作符
     // /保留锚的花括号——stage-1 视后续操作符/`{` 为段首（剥离不报错）。
-    // anchor_idx：锚字节串在 out 中的起始索引（ε 处置时 truncate 移除）。
+    // **锚链模型**（D16(1) 细化——M4-T4 fuzz idx=205 发现多锚链分叉后重
+    // 建模，GNU postfix 操作数语义实测锁定）：chain_anchor = 最近锚在 out
+    // 中的位置（操作数——每个锚重指）；`*`/`?` 把操作数锚记入 pending_dels
+    // （ε 移除标记；同锚多算子传递绑定 `x$**y`、交错链 `x^*^*y` 各自绑定）；
+    // `+` 不删（约束 firing ≡ 锚本身）；断链（普通 token/组界/串尾）时
+    // flush 降序移除标记位。实测：`x$$*y` rc1（仅删末锚——首锚 firing →
+    // 中段锚失败）、`x$**y` rc0、`x$$**y` rc1、`x$$$*y` rc1、`x$+*y` rc0、
+    // `^^?y` rc0+警告（首锚保留）。单锚链行为与旧 anchor_idx-truncate 等价
+    // （`x$*y`≡`xy`、`^*x`≡`x`、`x$+y` 保留、`x$$y` 全保留）。
     let mut at_seg = false;
-    let mut anchor_idx: Option<usize> = None;
+    let mut chain_anchor: Option<usize> = None;
+    let mut pending_dels: Vec<usize> = Vec::new();
     // D16（M4-T4）断言量化族：末位 token 为未分组 `\b`/`\B`（GNU LIMWORD/
     // NOTLIMWORD），assert_idx = 断言字节串在 out 中的起始索引（ε/dead 处置
     // 时 truncate 移除）。GNU lex 的 `\b`/`\B` 不清 laststart——前导操作符/
     // 花括号告警照常（实测 `\b*`/`\b?`/`\b+`/`\b{0}`/`\b{1}` 模式首均告警）。
     let mut at_assert = false;
     let mut assert_idx: Option<usize> = None;
+    // D16(4)（M4-T4 fuzz 发现）：bundled-regex（GNU stage-1）段首标记 es——
+    // 模式首/`(`/`|`/锚/断言/被剥 es 操作符链置真；普通原子/类/`)`/区间/
+    // 普通操作符推送置假。组内（depth>0）es 位 `*?+` 链紧邻 `)` → GNU
+    // stage-1 "Unmatched ( or \(" rc2（无警告——stage-1 错误抑制 stage-2）。
+    // 与 laststart（dfa.c lex 语义）不同源：`x\b*` laststart 假而 es 真。
+    let mut es = true;
+    // 组深度（`(`/`)` 计数；类/转义内不计）。
+    let mut depth: i32 = 0;
+    // 形状命中后待删除的 `)`（输出未闭合 `(` → 本方 glibc REG_EPAREN 同文）。
+    let mut pending_rparen = false;
     let mut i = 0;
     while i < pattern.len() {
         // D16：断言量化区间族预处置（命中即消费并 continue）。
         if at_assert && pattern[i] == b'{' {
+            es = false; // 各形态均消费区间（Literal/Overflow/Valid 皆 continue）
             // 分类镜像 stage-1 fetch_number_like 判定（M4-T3 锁定），溢出单列：
             // GNU 对断言后溢出走 dfaerror 小写 "regular expression too big"
             // （实测 `x\b{99999999999}` 小写；裸 `x{99999999999}` 大写 = glibc
@@ -417,7 +452,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                     at_assert = false;
                     assert_idx = None;
                     at_seg = false;
-                    anchor_idx = None;
+                    flush_anchor_dels(&mut out, &mut pending_dels);
+                    chain_anchor = None;
                     continue;
                 }
             }
@@ -441,26 +477,30 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 } else {
                     laststart = false;
                 }
+                // es：断言 → 段首（bundled parse 提前返回语义）；其余转义 → 原子
+                es = word_assert;
                 at_seg = false;
-                anchor_idx = None;
+                flush_anchor_dels(&mut out, &mut pending_dels);
+                chain_anchor = None;
             }
             b'[' => {
                 let end = class_end(pattern, i);
                 out.extend_from_slice(&pattern[i..end]);
                 i = end;
                 laststart = false;
+                es = false;
                 at_seg = false;
-                anchor_idx = None;
+                flush_anchor_dels(&mut out, &mut pending_dels);
+                chain_anchor = None;
                 at_assert = false;
                 assert_idx = None;
             }
             b'^' | b'$' => {
-                if anchor_idx.is_none() {
-                    anchor_idx = Some(out.len());
-                }
+                chain_anchor = Some(out.len());
                 out.push(pattern[i]);
                 i += 1;
                 at_seg = true;
+                es = true; // 锚使 bundled parse_expr 提前返回 → 段首
                 at_assert = false;
                 assert_idx = None;
                 // laststart 不变（GNU 实测：'^+x' 仍告警；'x$*y' 无告警）
@@ -469,17 +509,29 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 out.push(pattern[i]);
                 i += 1;
                 laststart = true;
+                es = true;
+                depth += 1;
                 at_seg = false;
-                anchor_idx = None;
+                flush_anchor_dels(&mut out, &mut pending_dels);
+                chain_anchor = None;
                 at_assert = false;
                 assert_idx = None;
             }
             b')' => {
-                out.push(pattern[i]);
+                // D16(4)：形状命中的对应 `)` 删除（输出未闭合 `(` → EPAREN）；
+                // 深度仍递减（语义上组已闭合）
+                if pending_rparen {
+                    pending_rparen = false;
+                } else {
+                    out.push(pattern[i]);
+                }
                 i += 1;
                 laststart = false;
+                es = false;
+                depth = (depth - 1).max(0);
                 at_seg = false;
-                anchor_idx = None;
+                flush_anchor_dels(&mut out, &mut pending_dels);
+                chain_anchor = None;
                 at_assert = false;
                 assert_idx = None;
             }
@@ -487,12 +539,35 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 out.push(pattern[i]);
                 i += 1;
                 laststart = true;
+                es = true;
                 at_seg = false;
-                anchor_idx = None;
+                flush_anchor_dels(&mut out, &mut pending_dels);
+                chain_anchor = None;
                 at_assert = false;
                 assert_idx = None;
             }
             b'*' | b'+' | b'?' => {
+                // D16(4)（M4-T4 fuzz 发现，probeL9 边界锁定）：组内（depth>0）
+                // es 段首 `*?+` 链紧邻 `)` → GNU stage-1（bundled regex）
+                // "Unmatched ( or \(" rc2、无警告（stage-1 错误抑制 stage-2
+                // 警告——本方 runner 错误路径先于警告发射，天然一致）。实测
+                // 触发：(^?)/(^*)/(^+)/($?)/($*)/(x^?)/(x$*)/(\b?)/(x\B?)/
+                // (*)/(a|*)/(a|?)/(|*)/((|*))/((^?))/(\b*?)/(^?)y；不触发：
+                // 算子后非 `)`（(^?y)/(*|x)/(x|*|y)/(^*x)）、顶层（x|*、*x）、
+                // 普通量化链（(x*?)）、区间（(^{2})/(a|{2})）、未闭合组
+                // （(x^?y——两端同 EPAREN）。处置：剥整条链 + 标记对应 `)`
+                // 删除 → 输出未闭合 `(` → 本方 glibc REG_EPAREN 同文（regerror
+                // 表逐码一致——M4-T5）。
+                let mut j = i;
+                while j < pattern.len() && matches!(pattern[j], b'*' | b'+' | b'?') {
+                    j += 1;
+                }
+                if es && depth > 0 && pattern.get(j) == Some(&b')') {
+                    pending_rparen = true;
+                    es = true; // 链延续：后续操作符仍 es 段首
+                    i = j;
+                    continue;
+                }
                 if laststart {
                     warnings.push(format!(
                         "warning: {} at start of expression",
@@ -508,15 +583,21 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                     // （GNU lex 操作符不清；`\b**` 链按 GNU 逐 token 告警）。
                 } else if at_seg {
                     // 锚后段首：stage-1 剥离（INDEP_OPS）；stage-2 零宽断言
-                    // 重复——链含 `*`/`?` → ε（移除锚串）；`+` → 保留锚
-                    // （链状态延续，后续操作符/花括号仍在段首）。
+                    // 重复——锚链模型（D16(1) 细化，fuzz idx=205 重建模）：
+                    // `*`/`?` 标记操作数锚（chain_anchor）待删（ε；同锚多算子
+                    // 传递绑定、交错链各自绑定——实测 `x$**y` 删该锚 rc0、
+                    // `x^*^*y` 双删 rc0）；`+` 不删（约束 firing ≡ 锚本身）。
+                    // 断链（普通 token/组界/串尾）时 flush 降序应用标记。
                     if pattern[i] == b'*' || pattern[i] == b'?' {
-                        if let Some(s) = anchor_idx.take() {
-                            out.truncate(s);
+                        if let Some(p) = chain_anchor {
+                            if !pending_dels.contains(&p) {
+                                pending_dels.push(p);
+                            }
                         }
                     }
                 } else if !laststart {
                     out.push(pattern[i]); // 普通操作符
+                    es = false;
                 }
                 // laststart 且非锚后段：剥离（退化，GNU 忽略）；laststart 不变
                 i += 1;
@@ -551,7 +632,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                     }
                     // 前导花括号已消费（锚链断开——后续操作符按普通语义）
                     at_seg = false;
-                    anchor_idx = None;
+                    flush_anchor_dels(&mut out, &mut pending_dels);
+                    chain_anchor = None;
                 } else if at_seg {
                     // 锚后段首：stage-1 剥离 `{`（parse_expr 因锚提前返回，
                     // INDEP_OPS 丢弃 `{` 重解析余部——无 stage-1 错误可能；
@@ -568,15 +650,19 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                         out.push(b'{');
                         i += 1;
                         at_seg = false;
-                        anchor_idx = None;
+                        flush_anchor_dels(&mut out, &mut pending_dels);
+                        chain_anchor = None;
                     } else if maxrep > RE_DUP_MAX as i64 {
                         // dfa.c 溢出检查无条件（无警告）：runner 发小写
                         // "regular expression too big" 后 rc2（字节无关）
                         too_big = true;
                         i = j;
                     } else if minrep == 0 {
-                        // {0}/{0,n}：退化移除前件或 QMARK/PLUS 零宽 → ε
-                        if let Some(s) = anchor_idx.take() {
+                        // {0}/{0,n}：退化移除操作数锚 → ε（链模型：操作数 =
+                        // 最近锚——GNU nsubtoks 移除前件 token；多锚+花括号
+                        // 病理边缘 D16(1) 登记近似）
+                        flush_anchor_dels(&mut out, &mut pending_dels);
+                        if let Some(s) = chain_anchor.take() {
                             out.truncate(s);
                         }
                         i = j;
@@ -628,18 +714,23 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                     i += 1;
                     laststart = false;
                 }
+                es = false; // 区间已消费（余部按原子流动置假）
             }
             other => {
                 out.push(other);
                 i += 1;
                 laststart = false;
+                es = false;
                 at_seg = false;
-                anchor_idx = None;
+                flush_anchor_dels(&mut out, &mut pending_dels);
+                chain_anchor = None;
                 at_assert = false;
                 assert_idx = None;
             }
         }
     }
+    // D16 锚链：串尾断链——应用删除标记
+    flush_anchor_dels(&mut out, &mut pending_dels);
     NormScan {
         bytes: out,
         warnings,
@@ -1345,6 +1436,71 @@ mod tests {
                 "{pat:?}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_ere_anchor_chain() {
+        // GNU 后缀操作数语义：`*`/`?` 绑定**最近一个**未消费锚（链尾），
+        // 同锚多操作符传递绑定；交错链各自绑定。仅链尾锚被 ε 移除。
+        // （fuzz idx=205 `Ec*[0147]*^^?` 假阳性修复：旧首锚截断模型误删全链）
+        // 仅最后一个 `$` 被移除，首个保留（中段 `$` 为字面量 → "xy" 不匹配）
+        let s = normalize_ere(b"x$$*y");
+        assert_eq!(s.bytes, b"x$y");
+        assert!(s.warnings.is_empty() && !s.too_big && !s.stage1_fatal);
+        // 同锚双 `*`：传递绑定同一锚（去重标记一次）→ 两锚皆移除
+        let s = normalize_ere(b"x$**y");
+        assert_eq!(s.bytes, b"xy");
+        assert!(s.warnings.is_empty());
+        // 交错链：各自绑定各自的锚 → 全移除
+        let s = normalize_ere(b"x^*^*y");
+        assert_eq!(s.bytes, b"xy");
+        assert!(s.warnings.is_empty());
+        // `+` 不标记（保留锚 ≡ required），但不清链：后续 `*` 仍绑定该锚
+        let s = normalize_ere(b"x$+*y");
+        assert_eq!(s.bytes, b"xy");
+        assert!(s.warnings.is_empty());
+        // 三锚一量词：仅链尾（第三个 `$`）移除
+        let s = normalize_ere(b"x$$$*y");
+        assert_eq!(s.bytes, b"x$$y");
+        assert!(s.warnings.is_empty());
+        // 前导双锚 + `?`：`^` 不清 laststart → 警告照发；仅第二锚移除
+        let s = normalize_ere(b"^^?y");
+        assert_eq!(
+            s.warnings,
+            vec!["warning: ? at start of expression".to_string()]
+        );
+        assert_eq!(s.bytes, b"^y");
+    }
+
+    #[test]
+    fn normalize_ere_group_es_op_unmatched() {
+        // D16(4)：组内（depth>0）es 段首位置的 `*`/`?` 链紧邻 `)` →
+        // GNU stage-1 "Unmatched ( or \(" rc2（无警告——stage-1 错误抑制
+        // stage-2）。处置：剥链 + pending_rparen（`)` 不入输出）→ 本方
+        // glibc REG_EPAREN 同消息（regerror 表逐字节一致，M4-T5）。
+        for pat in [
+            b"(^?)".as_slice(),
+            b"($?)",
+            b"(^*)",
+            b"(*)",
+            b"(a|*)",
+            b"(a|?)",
+        ] {
+            let s = normalize_ere(pat);
+            // 输出 = 剥链后的未闭 `(` 前缀（`)` 被吞）
+            assert_eq!(s.bytes, &pat[..pat.len() - 2], "{pat:?}");
+            assert!(
+                s.warnings.is_empty() && !s.too_big && !s.stage1_fatal,
+                "{pat:?}"
+            );
+        }
+        // 链后非 `)`（原子）→ 不触发：照常剥离/标记（at_seg 语义）
+        let s = normalize_ere(b"(^?y)");
+        assert_eq!(s.bytes, b"(y)");
+        // es=false（原子后操作符）→ 不触发：原样透传（glibc 接受）
+        let s = normalize_ere(b"(x*?)");
+        assert_eq!(s.bytes, b"(x*?)");
+        assert!(s.warnings.is_empty() && !s.too_big && !s.stage1_fatal);
     }
 
     #[test]

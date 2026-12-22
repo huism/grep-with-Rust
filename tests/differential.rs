@@ -3165,3 +3165,379 @@ fn ere_assert_quant_utf8_cases() {
     // 死片段在分组/类内不破坏编译
     diff_case_locale("AQ30", "en_US.utf8", &[s("-E"), s("x(\\b{1})y")], b"xy\n");
 }
+
+// ---------------------------------------------------------------------------
+// M4-T4：超长记录差分（probeL6 17/17 等价核对映射——100KB/1MB 行、头/中/尾
+// 命中、-n/-b/-o/-v/-c、上下文窗口、无尾换行、CRLF、-m、多模式、D15 字节）。
+// 记录经 stdin 传入（单记录多记录混合）；LC_ALL=C（缺省 run_one）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn long_record_cases() {
+    // 100KB 行：头部命中（全行输出）
+    let mut r100k = b"NEEDLE".to_vec();
+    r100k.extend_from_slice(&b"a".repeat(100_000 - r100k.len() - 1));
+    r100k.push(b'\n');
+    diff_case("LR01", &[b"-E", b"-e", b"NEEDLE"], &r100k, &[]);
+    // -o：100KB 行上的区间输出
+    diff_case("LR02", &[b"-E", b"-o", b"-e", b"NEEDLE"], &r100k, &[]);
+    // 1MB 行：中部命中 + -n -b 前缀
+    let mut r1m = b"x".repeat(500_000);
+    r1m.extend_from_slice(b"MID");
+    r1m.extend_from_slice(&b"y".repeat(1_000_000 - r1m.len() - 1));
+    r1m.push(b'\n');
+    diff_case("LR03", &[b"-E", b"-n", b"-b", b"-e", b"MID"], &r1m, &[]);
+    // -v：命中记录反转 → 无输出 rc1
+    diff_case("LR04", &[b"-E", b"-v", b"-e", b"NEEDLE"], &r100k, &[]);
+    // 无尾换行 200KB：输出不加换行
+    let mut r200k = b"z".repeat(200_000 - 3);
+    r200k.extend_from_slice(b"END");
+    diff_case("LR05", &[b"-E", b"-e", b"END"], &r200k, &[]);
+    // CRLF 长行：\r 在内容尾（tail/eol 边界）
+    let mut rcrlf = b"c".repeat(50_000);
+    rcrlf.extend_from_slice(b"needle\r");
+    rcrlf.push(b'\n');
+    diff_case("LR06", &[b"-E", b"-e", b"needle"], &rcrlf, &[]);
+    diff_case("LR06o", &[b"-E", b"-o", b"-e", b"needle"], &rcrlf, &[]);
+    // -C1 上下文：长行窗口 + 组分隔
+    let mut ctx = b"h".repeat(1_000);
+    ctx.push(b'\n');
+    ctx.extend_from_slice(b"MID-line\n");
+    ctx.extend_from_slice(&b"t".repeat(1_000));
+    ctx.push(b'\n');
+    diff_case("LR07", &[b"-E", b"-C", b"1", b"-e", b"MID"], &ctx, &[]);
+    // -m1：达限早停（后续命中记录不输出）
+    let mut mm = b"one\n".to_vec();
+    mm.extend_from_slice(b"MID-two\n");
+    mm.extend_from_slice(b"MID-three\n");
+    diff_case("LR08", &[b"-E", b"-m", b"1", b"-e", b"MID"], &mm, &[]);
+    // C locale 非法字节长行（无编码检查——全行输出）
+    let mut rbad = vec![0xffu8];
+    rbad.extend_from_slice(&b"q".repeat(50_000));
+    rbad.push(b'\n');
+    diff_case("LR09", &[b"-E", b"-e", b"q"], &rbad, &[]);
+    // 多模式长记录（命中一次输出）
+    diff_case(
+        "LR10",
+        &[b"-E", b"-e", b"NEEDLE", b"-e", b"OTHER"],
+        &r100k,
+        &[],
+    );
+    // -c 计数长记录
+    diff_case("LR11", &[b"-E", b"-c", b"-e", b"MID"], &r1m, &[]);
+}
+
+// ---------------------------------------------------------------------------
+// M4-T4：固定种子模糊差分（ROADMAP 验收：用例数增长、种子固定、最小失败转回归）
+//
+// 设计：
+// - splitmix64 手写 PRNG（无外部依赖）；种子缺省 0x20261223（固定），环境变量
+//   GREP_RS_FUZZ_SEED（十六进制）覆盖；用例数缺省 150，GREP_RS_FUZZ_CASES 覆盖
+//   （用例数增长）；GREP_RS_FUZZ_ONLY=<idx> 单例重跑（最小失败复现入口）。
+// - locale：en_US.utf8（grep-rs 对齐目标 = GNU 多字节/glibc 回退语义；
+//   C-locale 自有 DFA 分叉已登记 D16/基线节 15，不入模糊）。
+// - 生成器约束（规避已登记分叉形态，保证「两端必须一致」的模糊纯度）：
+//   1. 区间恒有效（池内固定小值形态）——无效形态（`{}`/`{2x}`/`{n>m}`/未闭合）
+//      与断言后无效组合已由 AQ 组/单测覆盖；
+//   2. 首 token 非量词/`)`/`|`（前导操作符警告族 B 组已覆盖）；
+//   3. 含 -o 时（-b 单独实测安全、-o 独有分叉——GNU -o/-b 区间恒走
+//      stage-1 glibc raw，本方归一化后区间在退化形态上分叉，D16(2) 类）：
+//      锚后不随量词/区间；**es 段首位置不随区间**（分支首 `|{0,2}`/开组后
+//      `({2}`/剥算子后 `*{0,2}` → 本方 `()` 退化 vs glibc raw 字面量——
+//      fuzz idx=27/195/381 实测）；断言后区间豁免（dead≡dead 一致）但
+//      `{0}` 仍排除（D16(3)）；算子后不随区间（`x*{2}` 未锁角）；
+//   4. 模式旗标互斥：-o 不与 -v/-x/-w/-c 同用（-v -o 等已知未锁形态）；
+//      -x/-w 不入池（M01/M11/U 组已覆盖）；-vc 允许（AQ27 已验）。
+//   5. **回退触发器排除（D16(5)，fuzz idx=44 发现）**：GNU dfasupported=false
+//      → glibc 回退按合并串判定（RE_SYNTAX_EGREP + RE_NEWLINE_ALT）——与
+//      本方自有 DFA 风格归一化在退化形态上分叉（前导 `{0,2}` 分支首 `()`
+//      ≡ 选择一切 vs glibc raw 字面量；实测 UTF-8 `A|[a-c]|{0,2}` 于 "d"
+//      GNU rc1/本方 rc0）。触发面（多字节 locale）：区间式 `[x-y]`、反
+//      `[^...]`、`\b`/`\B`/`\<`/`\>`、后向引用（任意 locale）；枚举
+//      `[abc]`/POSIX 命名类不触发（-i 亦不改变——实测）。生成器排除
+//      `\b`/`\B` 与含内容类，类池仅留 POSIX 命名（不触发、保留覆盖）。
+// - 失败工作流：mismatch → panic 携带 seed/idx/模式/记录/args 完整复现信息 →
+//   GREP_RS_FUZZ_SEED/GREP_RS_FUZZ_ONLY 重跑 → 手工最小化 → 转 AQ 式回归用例。
+// ---------------------------------------------------------------------------
+
+/// splitmix64（公共域算法）——确定性序列，跨平台一致。
+struct FuzzRng(u64);
+
+impl FuzzRng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+const FUZZ_SEED_DEFAULT: u64 = 0x2026_1223;
+
+fn fuzz_seed() -> u64 {
+    std::env::var("GREP_RS_FUZZ_SEED")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        .unwrap_or(FUZZ_SEED_DEFAULT)
+}
+
+/// 模式生成：token ∈ {字面量, `.`, 操作符, 区间, 锚, 断言, 组, 交替, 字符类}。
+/// `o_mode`（参数含 -o）施加约束 2/3（见组头注释）。返回字节模式（组闭合）。
+fn gen_pattern(rng: &mut FuzzRng, o_mode: bool) -> Vec<u8> {
+    const AL: &[u8] = b"abcdefABCDEF0123";
+    // D16(5) 触发面（源码 dfa.c:1020/1093/1156 + 判别矩阵实测，-i 同）：
+    // 触发 = 非 digit 命名类（alpha/space/…→ known_bracket_exp=false →
+    // BACKREF）、非数字区间（`[a-c]`）、反 `[^...]`（MBCSET）、多字节字符
+    // 入类、`\b`/`\B`/`\<`/`\>`（LIMWORD 族）、后向引用；不触发 =
+    // `[[:digit:]]`（唯一 single_byte_only）、数字区间 `[0-9]`/`[0-4]`、
+    // ASCII 枚举 `[abc]`（-i 折叠亦 setbit_wc 入 ccl）。类池仅留不触发形态；
+    // 其余类/断言由 AQ/B/U 组覆盖。
+    const CLS: &[&[u8]] = &[b"[[:digit:]]", b"[0-9]", b"[abc]", b"[XYZ]", b"[0147]"];
+    const IVS: &[&[u8]] = &[
+        b"{1}", b"{2}", b"{3}", b"{1,2}", b"{1,3}", b"{2,3}", b"{1,}", b"{2,}", b"{0,1}", b"{0,2}",
+        b"{,2}", b"{,3}", b"{0}",
+    ];
+    let mut out: Vec<u8> = Vec::new();
+    let n_toks = 1 + rng.below(10);
+    let mut depth: i32 = 0;
+    // 末位 token 语义标记：b'n'=锚、b'w'=断言、b'a'=原子（字面量/类/点/组闭）、
+    // 其他 = 非原子（操作符/区间/开组/交替——量词可随）
+    let mut last: u8 = 0;
+    // es 段首跟踪（镜像 normalize_ere）：模式首/`(`/`|`/锚/断言/被剥 es
+    // 算子置真；原子/类/点/`)`/推送算子/区间消费置假——o_mode 过滤规则用
+    let mut es_g = true;
+    for _ in 0..n_toks {
+        let r = rng.below(1000);
+        let mut cat = if r < 380 {
+            0 // 字面量
+        } else if r < 430 {
+            1 // .
+        } else if r < 530 {
+            2 // * + ?
+        } else if r < 640 {
+            3 // {...}
+        } else if r < 710 {
+            4 // ^ $
+        } else if r < 800 {
+            5 // \b \B
+        } else if r < 860 {
+            6 // (
+        } else if r < 900 {
+            7 // )
+        } else if r < 950 {
+            8 // |
+        } else {
+            9 // [...]
+        };
+        // 约束过滤（重掷 → 字面量）
+        let mut roll = false;
+        if out.is_empty() && matches!(cat, 2 | 3 | 7 | 8) {
+            roll = true; // 首 token 非量词/`)`/`|`
+        }
+        if cat == 5 {
+            roll = true; // D16(5)：`\b`/`\B`（LIMWORD 族）触发回退——整体排除
+        }
+        if o_mode && es_g && cat == 3 && last != b'w' {
+            // D16(2)：es 段首区间（分支首/开组后/剥算子后）→ 本方 `()` 退化
+            // vs glibc raw 字面量——`-o` 区间分叉；断言后豁免（dead≡dead）
+            roll = true;
+        }
+        if o_mode && last == b'q' && cat == 3 {
+            roll = true; // 算子后区间（`x*{2}` 未锁角）
+        }
+        if matches!(cat, 2 | 3) && last == b'n' && o_mode {
+            roll = true; // D16(2)：锚后不随量词（-o）
+        }
+        if roll {
+            cat = 0;
+        }
+        match cat {
+            0 => {
+                out.push(AL[rng.below(AL.len())]);
+                last = b'a';
+                es_g = false;
+            }
+            1 => {
+                out.push(b'.');
+                last = b'a';
+                es_g = false;
+            }
+            2 => {
+                out.push(b"*+?"[rng.below(3)]);
+                last = b'q';
+                // es_g 不变：es 真 → 算子被剥（es 延续）；es 假 → 推送（es 已假）
+            }
+            3 => {
+                // 区间池；D16(3)：断言后 + -o → 排除 `{0}`（ε 移除零区间 quirk）
+                let mut pool = IVS;
+                if o_mode && last == b'w' {
+                    pool = &[
+                        b"{1}", b"{2}", b"{3}", b"{1,2}", b"{1,3}", b"{2,3}", b"{1,}", b"{2,}",
+                        b"{0,1}", b"{0,2}", b"{,2}", b"{,3}",
+                    ];
+                }
+                out.extend_from_slice(pool[rng.below(pool.len())]);
+                last = b'q';
+                es_g = false; // 区间消费（余部按原子流动）
+            }
+            4 => {
+                out.push(b"^$"[rng.below(2)]);
+                last = b'n';
+                es_g = true;
+            }
+            5 => {
+                out.push(b'\\');
+                out.push(b"bB"[rng.below(2)]);
+                last = b'w';
+                es_g = true;
+            }
+            6 => {
+                out.push(b'(');
+                depth += 1;
+                last = 0;
+                es_g = true;
+            }
+            7 => {
+                if depth > 0 {
+                    out.push(b')');
+                    depth -= 1;
+                    last = b'a';
+                    es_g = false;
+                } else {
+                    out.push(AL[rng.below(AL.len())]);
+                    last = b'a';
+                    es_g = false;
+                }
+            }
+            8 => {
+                out.push(b'|');
+                last = 0;
+                es_g = true;
+            }
+            _ => {
+                out.extend_from_slice(CLS[rng.below(CLS.len())]);
+                last = b'a';
+                es_g = false;
+            }
+        }
+    }
+    while depth > 0 {
+        out.push(b')');
+        depth -= 1;
+    }
+    out
+}
+
+/// 记录生成：1–3 条、每条 0–40 字符（同一字面字母表，含空格）；合成数据。
+fn gen_records(rng: &mut FuzzRng) -> Vec<u8> {
+    const AL: &[u8] = b"abcdefABCDEF0123 ";
+    let n = 1 + rng.below(3);
+    let mut buf = Vec::new();
+    for _ in 0..n {
+        let len = rng.below(41);
+        for _ in 0..len {
+            buf.push(AL[rng.below(AL.len())]);
+        }
+        buf.push(b'\n');
+    }
+    buf
+}
+
+/// 参数生成（约束 4：模式旗标互斥、-x/-w 不入池）。
+fn gen_args(rng: &mut FuzzRng, pats: &[&[u8]], o_mode: bool) -> Vec<Vec<u8>> {
+    let mut args: Vec<Vec<u8>> = vec![b"-E".to_vec()];
+    if rng.below(100) < 30 {
+        args.push(b"-n".to_vec());
+    }
+    if rng.below(100) < 20 {
+        args.push(b"-b".to_vec());
+    }
+    if rng.below(100) < 25 {
+        args.push(b"-i".to_vec());
+    }
+    if rng.below(100) < 25 {
+        args.push(b"-m".to_vec());
+        args.push(format!("{}", 1 + rng.below(3)).into_bytes());
+    }
+    if o_mode {
+        args.push(b"-o".to_vec());
+    } else {
+        let mode = rng.below(100);
+        if mode < 15 {
+            args.push(b"-c".to_vec());
+        } else if mode < 30 {
+            args.push(b"-v".to_vec());
+        } else if mode < 35 {
+            args.push(b"-vc".to_vec());
+        }
+    }
+    for p in pats {
+        args.push(b"-e".to_vec());
+        args.push(p.to_vec());
+    }
+    args
+}
+
+#[test]
+fn fuzz_differential_cases() {
+    let seed = fuzz_seed();
+    let only = std::env::var("GREP_RS_FUZZ_ONLY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let n = std::env::var("GREP_RS_FUZZ_CASES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(150);
+    let mut rng = FuzzRng::new(seed);
+    let cwd = std::env::temp_dir();
+    let refg = find_reference();
+    for idx in 0..n {
+        // 生成序列确定性：先全量生成再按 ONLY 跳过（复现运行一致）
+        let o_mode = rng.below(100) < 40;
+        let pat1 = gen_pattern(&mut rng, o_mode);
+        let pat2 = if rng.below(100) < 30 {
+            Some(gen_pattern(&mut rng, o_mode))
+        } else {
+            None
+        };
+        let recs = gen_records(&mut rng);
+        let pats: &[&[u8]] = match &pat2 {
+            Some(p2) => &[pat1.as_slice(), p2.as_slice()],
+            None => &[pat1.as_slice()],
+        };
+        let args = gen_args(&mut rng, pats, o_mode);
+        if only == Some(idx) || only.is_none() {
+            let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
+            let ours = run_one_locale(
+                Path::new(our_binary()),
+                &arg_refs,
+                &recs,
+                &cwd,
+                "en_US.utf8",
+            );
+            let theirs = run_one_locale(&refg, &arg_refs, &recs, &cwd, "en_US.utf8");
+            let ctx = format!(
+                "模糊差分失配：seed={seed:#x} idx={idx}\n复现：GREP_RS_FUZZ_SEED={seed:x} \
+                 GREP_RS_FUZZ_ONLY={idx} cargo test --locked --test differential \
+                 fuzz_differential_cases -- --nocapture\npat1={pat1:?} pat2={pat2:?}\n\
+                 args={args:?}\nrecords={recs:?}\n参照: {theirs:?}\n本方: {ours:?}"
+            );
+            let our_out = normalize(&ours.stdout, Path::new(our_binary()));
+            let their_out = normalize(&theirs.stdout, &refg);
+            let our_err = normalize(&ours.stderr, Path::new(our_binary()));
+            let their_err = normalize(&theirs.stderr, &refg);
+            assert_eq!(our_out, their_out, "stdout 差异\n{ctx}");
+            assert_eq!(our_err, their_err, "stderr 差异\n{ctx}");
+            assert_eq!(ours.status, theirs.status, "退出状态差异\n{ctx}");
+        }
+    }
+}
