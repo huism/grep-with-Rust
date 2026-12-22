@@ -93,6 +93,18 @@ fn search(
         Ok(p) => p,
         Err(code) => return code,
     };
+    // GNU 实测（src/grep.c update_patterns）：合并模式串按字节去重（保留
+    // 首现）——影响警告次数（-e '{2}' -e '{2}' 仅一条）与 -P 单模式计数
+    // （-P -e x -e x → rc0）。
+    let patterns: Vec<Vec<u8>> = {
+        let mut deduped: Vec<Vec<u8>> = Vec::with_capacity(patterns.len());
+        for p in &patterns {
+            if !deduped.iter().any(|q| q == p) {
+                deduped.push(p.clone());
+            }
+        }
+        deduped
+    };
     // GNU 实测：-P 仅支持单模式——多模式（含内联 LF 拆分、-f 多行展开）→
     // `{prog}: the -P option only supports a single pattern` rc2；计数检查
     // 先于编译（非法正则 + 多模式 → 计数错胜）；-f 文件读取错误先行。
@@ -119,15 +131,25 @@ fn search(
             }
         }
     }
-    // 3. 编译（ERE 前导 `*` 归一化 + 警告；差异 D7 处置；PCRE 错误文案 =
-    //    pcre2 原文，GNU 同库同文）
+    // 3. 编译（ERE 前导操作符/花括号归一化：GNU 两阶段管线处置，差异
+    //    D4/D7；PCRE 错误文案 = pcre2 原文，GNU 同库同文）。GNU 时序：
+    //    stage-1 校验错误先于一切 stage-2 警告（编译错误 → 警告丢弃）；
+    //    stage-1 通过 → 警告按模式序发射（-s/-q 不抑制），前导区间溢出
+    //    在警告后报原文 "regular expression too big" 并终止（小写、无包装）。
     let kind = match s.kind {
         ArgKind::Bre => Kind::Bre,
         ArgKind::Ere => Kind::Ere,
         ArgKind::Fixed => Kind::Fixed,
         ArgKind::Pcre => Kind::Pcre,
     };
-    let normalized = normalize_patterns(kind, &patterns, prog, out, err);
+    let scans: Vec<engine::NormScan> = match kind {
+        Kind::Ere => patterns.iter().map(|p| engine::normalize_ere(p)).collect(),
+        _ => patterns
+            .iter()
+            .map(|p| engine::NormScan::plain(p))
+            .collect(),
+    };
+    let normalized: Vec<Vec<u8>> = scans.iter().map(|sc| sc.bytes.clone()).collect();
     let matcher = match engine::compile(kind, &normalized, s.ignore_case, s.line_regexp) {
         Ok(m) => m,
         Err(e) => {
@@ -135,6 +157,15 @@ fn search(
             return 2;
         }
     };
+    for scan in &scans {
+        for w in &scan.warnings {
+            diag(out, err, prog, w);
+        }
+        if scan.too_big {
+            diag(out, err, prog, "regular expression too big");
+            return 2;
+        }
+    }
     // 4. 文件名前缀规则（GNU 实测 H65b/H67/H79/H86）：
     //    show_name = 操作数 > 1 || （递归 && 存在目录操作数）；-h/-H 覆盖。
     //    「存在目录操作数」用 stat 预判（静默：错误诊断仍在展开时点发出，
@@ -705,29 +736,6 @@ fn split_patterns(data: &[u8]) -> Vec<Vec<u8>> {
 /// t7/t7b 实测）不对称。`""` → `[""]`（单空模式，T04 夹具不受影响）。
 fn split_inline_pattern(v: &[u8]) -> Vec<Vec<u8>> {
     v.split(|&b| b == b'\n').map(|x| x.to_vec()).collect()
-}
-
-/// ERE 前导 `*` 归一化：GNU 实测每星一条警告后忽略（差异 D7 处置）。
-/// -s 是否抑制警告未实测，暂不抑制（登记）。
-fn normalize_patterns(
-    kind: Kind,
-    pats: &[Vec<u8>],
-    prog: &str,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> Vec<Vec<u8>> {
-    if kind != Kind::Ere {
-        return pats.to_vec();
-    }
-    let mut result = Vec::with_capacity(pats.len());
-    for p in pats {
-        let (np, stars) = engine::normalize_ere_leading_stars(p);
-        for _ in 0..stars {
-            diag(out, err, prog, "warning: * at start of expression");
-        }
-        result.push(np.to_vec());
-    }
-    result
 }
 
 fn input_name(input: &InputSpec, s: &Settings) -> Vec<u8> {

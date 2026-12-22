@@ -36,7 +36,7 @@ pub fn run(
     args: Vec<OsString>,
     stdin: impl Read,
     stdout: impl Write,
-    stderr: impl Write,
+    mut stderr: impl Write,
 ) -> i32 {
     // 与 GNU grep 一致：从环境变量初始化 locale（setlocale(LC_ALL, "")）。
     // 必须先于任何 regcomp/regexec：影响字符类、折叠与多字节语义。
@@ -51,6 +51,14 @@ pub fn run(
     let posixly_correct = std::env::var_os("POSIXLY_CORRECT").is_some();
     match args::parse(&args, posixly_correct) {
         Ok(s) => {
+            // GNU 实测：解析期警告（-u 遗留选项等）先于其余输出处置
+            if !s.warnings.is_empty() {
+                let mut err = std::io::BufWriter::new(&mut stderr);
+                for w in &s.warnings {
+                    let _ = writeln!(err, "{prog_str}: {w}");
+                }
+                let _ = err.flush();
+            }
             if s.help {
                 let mut out = std::io::BufWriter::new(stdout);
                 let _ = write!(out, "{}", help_text(base));
@@ -67,6 +75,10 @@ pub fn run(
         }
         Err(e) => {
             let mut err = std::io::BufWriter::new(stderr);
+            // 警告先于错误消息（GNU：getopt 序内已发出）
+            for w in &e.warnings {
+                let _ = writeln!(err, "{prog_str}: {w}");
+            }
             if !e.message.is_empty() {
                 let _ = writeln!(err, "{prog_str}: {}", e.message);
             }

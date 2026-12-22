@@ -461,6 +461,264 @@ fn parse_error_cases() {
     diff_case("E15", &[b"-f", b"/tmp", b"x"], b"x\n", &[]); // -f 目录 → 错误
 }
 
+// ---------------------------------------------------------------------------
+// M4-T3：ERE 花括号/操作符两阶段管线（GNU 3.11 lib/dfa.c + lib/regcomp.c +
+// src/dfasearch.c 源码核对 + 探测矩阵，差异 D4/D7 处置验证）。
+// 排除项：stage-1 致命错误的文案包装差异（D9，M4-T5 复核）——如 `a{}`、
+// `a{2,1}`、`a{32768}`、`{[}`、`-e {2} -e a{2,1}`；前导/锚后花括号的
+// `-o`/`-b` 区间（stage-1/stage-2 分叉已登记）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ere_brace_operator_cases() {
+    let zzz: &[u8] = b"zzz\n";
+    let flit: &[u8] = b"{}\n{2}\n{2x}\n";
+    let fabc: &[u8] = b"abccc\nabc\n";
+    let faa: &[u8] = b"aa\n";
+    let fempty: &[u8] = b"\n";
+    let fxy: &[u8] = b"xy\n";
+    let fab: &[u8] = b"ab\n";
+    let fzx: &[u8] = b"zxsx\n";
+    let fxx: &[u8] = b"xx\n";
+    let flitcar: &[u8] = b"a^b\n";
+    let flitol: &[u8] = b"x$y\n";
+
+    // 前导有效区间：警告 + 退化空匹配（选择一切记录）
+    diff_case("B01", &[b"-E", b"-e", b"{2}"], b"", &[("f", zzz)]);
+    diff_case(
+        "B02",
+        &[b"-E", b"-e", b"{2}", b"-e", b"{2}"],
+        b"",
+        &[("f", zzz)],
+    ); // 去重 → 1 警告
+    diff_case(
+        "B03",
+        &[b"-E", b"-e", b"{2}", b"-e", b"{3}"],
+        b"",
+        &[("f", zzz)],
+    ); // 2 警告
+    diff_case("B04", &[b"-E", b"-e", b"{2}{3}"], b"", &[("f", zzz)]); // 第二个非前导
+    diff_case("B05", &[b"-E", b"-e", b"{2}abc"], b"", &[("f", fabc)]);
+    diff_case("B06", &[b"-E", b"-e", b"{2}abc{3}"], b"", &[("f", fabc)]); // ≡ abccc
+    diff_case("B07", &[b"-E", b"-e", b"{0}abc"], b"", &[("f", fabc)]);
+    diff_case("B08", &[b"-E", b"-e", b"{2,}abc"], b"", &[("f", fabc)]);
+    diff_case("B09", &[b"-E", b"-e", b"{999,}"], b"", &[("f", zzz)]);
+    diff_case("B10", &[b"-E", b"-e", b"{,}"], b"", &[("f", zzz)]);
+    diff_case("B11", &[b"-E", b"-e", b"{,3}"], b"", &[("f", zzz)]);
+    diff_case("B12", &[b"-E", b"-e", b"{0}"], b"", &[("f", zzz)]);
+    diff_case("B13", &[b"-E", b"-e", b"{32768}"], b"", &[("f", zzz)]); // 警告 + 小写溢出 rc2
+    diff_case("B14", &[b"-E", b"-e", b"{99999}"], b"", &[("f", zzz)]); // 数字饱和 32768
+    diff_case("B15", &[b"-E", b"-e", b"{2,32768}"], b"", &[("f", zzz)]);
+    diff_case("B16", &[b"-E", b"-e", b"{32767}"], b"", &[("f", zzz)]); // 边界：不溢出
+    diff_case("B17", &[b"-E", b"-e", b"{2,32767}"], b"", &[("f", zzz)]);
+    diff_case("B18", &[b"-E", b"-e", b"^{2}"], b"", &[("f", zzz)]); // 锚不清 laststart
+    diff_case(
+        "B19",
+        &[b"-E", b"-e", b"{2}", b"-e", b"{32768}"],
+        b"",
+        &[("f", zzz)],
+    ); // 2 警告 + 错误
+    diff_case(
+        "B20",
+        &[b"-E", b"-e", b"{32768}", b"-e", b"{2}"],
+        b"",
+        &[("f", zzz)],
+    ); // die 停止后续
+    diff_case("B21", &[b"-E", b"-e", b"{2}"], b"zzz\n", &[]); // stdin
+    diff_case("B22", &[b"-c", b"-E", b"-e", b"{2}"], b"", &[("f", faa)]);
+    diff_case("B23", &[b"-v", b"-E", b"-e", b"{2}"], b"", &[("f", zzz)]);
+    diff_case("B24", &[b"-x", b"-E", b"-e", b"{2}"], b"", &[("f", fempty)]);
+    diff_case("B25", &[b"-w", b"-E", b"-e", b"{2}"], b"", &[("f", zzz)]);
+    diff_case("B26", &[b"-s", b"-E", b"-e", b"{2}"], b"", &[("f", zzz)]); // -s 不抑制警告
+    diff_case("B27", &[b"-q", b"-E", b"-e", b"{2}"], b"", &[("f", zzz)]); // -q 不抑制警告
+    diff_case(
+        "B28",
+        &[b"-E", b"-f", b"p"],
+        b"",
+        &[("f", zzz), ("p", b"{2}\n")],
+    );
+
+    // 字面量/回退形态（无警告）：stage-2 RE_INVALID_INTERVAL_ORD → normal_char
+    diff_case(
+        "B29",
+        &[b"-E", b"-e", b"{999...}"],
+        b"",
+        &[("f", b"{999...}\n")],
+    );
+    diff_case("B30", &[b"-E", b"-e", b"{999...}"], b"", &[("f", zzz)]);
+    diff_case("B31", &[b"-E", b"-e", b"{999...,}"], b"", &[("f", zzz)]);
+    diff_case("B32", &[b"-E", b"-e", b"{2,999...}"], b"", &[("f", zzz)]);
+    diff_case("B33", &[b"-E", b"-e", b"{2x}"], b"", &[("f", flit)]);
+    diff_case("B34", &[b"-E", b"-e", b"{}"], b"", &[("f", flit)]); // stage-1 丢弃前导 `{` → 字面量
+    diff_case("B35", &[b"-E", b"-e", b"{2, 3}"], b"", &[("f", zzz)]);
+    diff_case("B36", &[b"-E", b"-e", b"{ 2}"], b"", &[("f", zzz)]);
+    diff_case("B37", &[b"-E", b"-e", b"{2,3x}"], b"", &[("f", zzz)]);
+    diff_case("B38", &[b"-E", b"-e", b"{"], b"", &[("f", zzz)]);
+    diff_case("B39", &[b"-E", b"-e", b"{2"], b"", &[("f", zzz)]);
+    diff_case("B40", &[b"-E", b"-e", b"{2,1}"], b"", &[("f", zzz)]);
+    diff_case("B41", &[b"-E", b"-e", b"{2,3,4}"], b"", &[("f", zzz)]);
+    diff_case("B41b", &[b"-E", b"-e", b"{2*}"], b"", &[("f", zzz)]);
+
+    // 非前导 {0}/{0,0} 退化：glibc parse_dup_op 释放前件 ≡ dfa.c closure 移除
+    diff_case("B42", &[b"-E", b"-e", b"a{0}"], b"", &[("f", zzz)]);
+    diff_case("B43", &[b"-E", b"-e", b"ab{0}"], b"", &[("f", b"a\n")]);
+    diff_case("B44", &[b"-E", b"-e", b"ab{0}"], b"", &[("f", b"b\n")]);
+    diff_case("B45", &[b"-E", b"-e", b"a{0}b"], b"", &[("f", b"b\n")]);
+    // 注：`a{2,32767}` 边界区间两端一致（探测手动核对 MATCH：rc0 命中 "aa"），
+    // 但 GNU 大区间树展开超差分 harness 10s 超时——不入自动矩阵。
+    diff_case("B47", &[b"-E", b"-e", b"a{2}"], b"", &[("f", faa)]);
+
+    // 前导操作符：警告 + 剥离（退化忽略）
+    diff_case("B48", &[b"-E", b"-e", b"*x"], b"", &[("f", zzz)]);
+    diff_case("B49", &[b"-E", b"-e", b"+x"], b"", &[("f", zzz)]);
+    diff_case("B50", &[b"-E", b"-e", b"?x"], b"", &[("f", zzz)]);
+    diff_case("B51", &[b"-E", b"-e", b"*+x"], b"", &[("f", zzz)]); // 2 警告
+    diff_case("B52", &[b"-E", b"-e", b"^+x"], b"", &[("f", zzz)]); // 锚不清 laststart
+    diff_case("B53", &[b"-E", b"-e", b"*"], b"", &[("f", zzz)]); // 单独 ≡ 空匹配
+    diff_case("B54", &[b"-E", b"-e", b"({2})"], b"", &[("f", zzz)]);
+    diff_case("B55", &[b"-E", b"-e", b"a|{2}"], b"", &[("f", zzz)]);
+    diff_case("B56", &[b"-E", b"-e", b"(|{2})"], b"", &[("f", zzz)]);
+
+    // 锚后段族（ERE 锚恒锚；stage-1 剥离段首操作符/花括号，无 stage-1 错误）：
+    // `*`/`?` 链 → ε 移除锚；`+`/`{n≥1}` → 保留锚；`{0}` 族 → ε；溢出 → 小写错误
+    diff_case("B57", &[b"-E", b"-e", b"x$*y"], b"", &[("f", fxy)]);
+    diff_case("B58", &[b"-E", b"-e", b"x$?y"], b"", &[("f", fxy)]);
+    diff_case("B59", &[b"-E", b"-e", b"x$+y"], b"", &[("f", fxy)]);
+    diff_case("B60", &[b"-E", b"-e", b"x$+"], b"", &[("f", fxx)]); // ≡ x 行尾
+    diff_case("B61", &[b"-E", b"-e", b"x${2}"], b"", &[("f", fxx)]);
+    diff_case("B62", &[b"-E", b"-e", b"x${2}y"], b"", &[("f", fxy)]);
+    diff_case("B63", &[b"-E", b"-e", b"x${0}y"], b"", &[("f", fxy)]);
+    diff_case("B64", &[b"-E", b"-e", b"x${0}"], b"", &[("f", fxx)]);
+    diff_case("B65", &[b"-E", b"-e", b"x${0,3}y"], b"", &[("f", fxy)]);
+    diff_case("B66", &[b"-E", b"-e", b"x${2,}y"], b"", &[("f", fxy)]);
+    diff_case("B67", &[b"-E", b"-e", b"x${1,2}y"], b"", &[("f", fxy)]);
+    diff_case("B68", &[b"-E", b"-e", b"x$**y"], b"", &[("f", fxy)]);
+    diff_case("B69", &[b"-E", b"-e", b"x$+*y"], b"", &[("f", fxy)]);
+    diff_case("B70", &[b"-E", b"-e", b"^*x"], b"", &[("f", fzx)]); // 警告 + ε ≡ x 任意处
+    diff_case("B71", &[b"-E", b"-e", b"^?x"], b"", &[("f", fzx)]);
+    diff_case("B72", &[b"-E", b"-e", b"^+x"], b"", &[("f", fzx)]); // ≡ ^x
+    diff_case("B73", &[b"-E", b"-e", b"a^*b"], b"", &[("f", fab)]);
+    diff_case("B74", &[b"-E", b"-e", b"a^+b"], b"", &[("f", fab)]);
+    diff_case("B75", &[b"-E", b"-e", b"(^*x)"], b"", &[("f", fzx)]); // 组内 laststart
+    diff_case("B76", &[b"-E", b"-e", b"a|^*x"], b"", &[("f", fzx)]);
+    diff_case("B77", &[b"-E", b"-e", b"x${32768}y"], b"", &[("f", fxy)]); // 小写溢出无警告
+    diff_case("B78", &[b"-E", b"-e", b"x${32768}"], b"", &[("f", fxx)]);
+    diff_case("B79", &[b"-E", b"-e", b"x${2,32768}y"], b"", &[("f", fxy)]);
+    diff_case("B80", &[b"-E", b"-e", b"x${2x}y"], b"", &[("f", fxy)]); // 无效 → 字面量（断链）
+    diff_case("B81", &[b"-E", b"-e", b"a${999...}b"], b"", &[("f", fab)]);
+    diff_case("B82", &[b"-E", b"-e", b"x$$y"], b"", &[("f", fxy)]); // 双锚永不匹配
+    diff_case("B83", &[b"-E", b"-e", b"a^b"], b"", &[("f", flitcar)]); // 中段 ^ = 锚（非字面量）
+    diff_case("B84", &[b"-E", b"-e", b"x$y"], b"", &[("f", flitol)]);
+    diff_case("B85", &[b"-E", b"-e", b"x^^y"], b"", &[("f", flitol)]);
+
+    // BRE/-F：花括号/操作符均字面量（不归一化、无警告）
+    diff_case("B86", &[b"-G", b"-e", b"{2}"], b"", &[("f", flit)]);
+    diff_case("B87", &[b"-G", b"-e", b"{2}"], b"", &[("f", zzz)]);
+    diff_case("B88", &[b"-F", b"-e", b"{2}"], b"", &[("f", flit)]);
+    diff_case("B89", &[b"-G", b"-e", b"a^b"], b"", &[("f", flitcar)]); // BRE 中段 ^ 字面量
+    diff_case("B90", &[b"-G", b"-e", b"x$y"], b"", &[("f", flitol)]);
+}
+
+// ---------------------------------------------------------------------------
+// M4-T3：长选项缩写/歧义/等价解析与 -u 警告（glibc getopt_long 规则实测 +
+// src/grep.c long_options 表核对，差异 D8 处置验证）。歧义消息含完整 token
+// （带 =值）与候选列表（排除与首匹配等价的项）；Usage/Try 行 basename 归一。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn long_abbrev_cases() {
+    let zzz: &[u8] = b"zzz\n";
+    let flit: &[u8] = b"{2}\n";
+    let f2a: &[u8] = b"aa\naa\n";
+
+    // 歧义缩写（消息逐字节对照）
+    diff_case("A01", &[b"--c", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A02", &[b"--f", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A03", &[b"--i", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A04", &[b"--l", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A05", &[b"--line", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A06", &[b"--nul", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A07", &[b"--excl=x", b"f"], b"", &[("f", zzz)]); // 消息含完整 token（带 =值）
+    diff_case("A08", &[b"--bin", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A09", &[b"--w", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A10", &[b"--r", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A11", &[b"--d", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A12", &[b"--=x", b"f"], b"", &[("f", zzz)]); // 空前缀 → 全表 50 项
+
+    // 缺参：消息用解析后全名；no_argument +  Attached 值 → doesn't allow
+    diff_case("A13", &[b"--max-c"], b"", &[]);
+    diff_case("A14", &[b"--lab"], b"", &[]);
+    diff_case("A15", &[b"--incl"], b"", &[]);
+    diff_case("A16", &[b"--count=1"], b"", &[]);
+
+    // 等价缩写解析（color/colour；fixed-regexp/fixed-strings）
+    diff_case("A17", &[b"--colo", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A18", &[b"--fix", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A19", &[b"--fixed-s", b"x", b"f"], b"", &[("f", zzz)]);
+
+    // 唯一前缀/精确/值消费怪癖
+    diff_case("A20", &[b"--q", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A21", &[b"--s", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A22", &[b"--no-mess", b"x", b"nofile"], b"", &[("f", zzz)]); // rc2 无消息
+    diff_case("A23", &[b"--direc=rec", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A24", &[b"--max-c", b"1", b"a", b"f2"], b"", &[("f2", f2a)]);
+    diff_case("A25", &[b"--label", b"-n", b"x", b"f"], b"", &[("f", zzz)]); // 消费下一 argv（dash-like）
+    diff_case("A26", &[b"--binary", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case(
+        "A27",
+        &[b"--fixed-regexp", b"{2}", b"f"],
+        b"",
+        &[("f", flit)],
+    );
+    diff_case("A28", &[b"--rec", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A29", &[b"--byte", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A30", &[b"--con", b"x", b"f"], b"", &[("f", zzz)]); // context 消费 x → 非法长度
+
+    // -u 遗留选项警告（每次出现一条；-s/-q 不抑制）
+    diff_case("A31", &[b"-u", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A32", &[b"-uu", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A33", &[b"-s", b"-u", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("A34", &[b"-u"], b"", &[]); // 警告 + usage rc2
+    diff_case("A35", &[b"--unix-by", b"x", b"f"], b"", &[("f", zzz)]);
+}
+
+// ---------------------------------------------------------------------------
+// M4-T3：-d/--directories 的 GNU argmatch 语义（lib/argmatch.c 源码 + 实测）：
+// 精确优先（表序）；唯一前缀采用；多前缀 ambiguous；零个 invalid；大小写敏感；
+// 空值 ambiguous。消息引用随 locale（LC_ALL=C → ASCII '；UTF-8 → ‘ ’），
+// 转义：右 quote `\'`、控制字节三位八进制、\t 等命定转义（quotearg 规则）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dir_action_argmatch_cases() {
+    let zzz: &[u8] = b"zzz\n";
+    diff_case("DA01", &[b"-d", b"bogus", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("DA02", &[b"-d", b"r", b"x", b"f"], b"", &[("f", zzz)]); // read/recurse → ambiguous
+    diff_case("DA03", &[b"-d", b"", b"x", b"f"], b"", &[("f", zzz)]); // 空前缀命中全部 → ambiguous
+    diff_case("DA04", &[b"-d", b"re", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("DA05", &[b"-d", b"READ", b"x", b"f"], b"", &[("f", zzz)]); // 大小写敏感 → invalid
+    diff_case("DA06", &[b"-d", b"rec", b"x", b"f"], b"", &[("f", zzz)]); // 唯一前缀
+    diff_case("DA07", &[b"-d", b"rea", b"x", b"f"], b"", &[("f", zzz)]); // 仅 read 前缀
+    diff_case("DA08", &[b"-d", b"s", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case("DA09", &[b"-d", b"ski", b"x", b"f"], b"", &[("f", zzz)]);
+    diff_case(
+        "DA10",
+        &[b"--directories=bogus", b"x", b"f"],
+        b"",
+        &[("f", zzz)],
+    );
+    diff_case("DA11", &[b"-d", b"a'b", b"x", b"f"], b"", &[("f", zzz)]); // 右 quote 转义 \'
+    diff_case("DA12", &[b"-d", b"\x01", b"x", b"f"], b"", &[("f", zzz)]); // \001 八进制
+    diff_case("DA13", &[b"-d", b"\x7f", b"x", b"f"], b"", &[("f", zzz)]); // \177
+    diff_case("DA14", &[b"-d", b"\t", b"x", b"f"], b"", &[("f", zzz)]); // \t 命定转义
+    diff_case(
+        "DA15",
+        &[b"-d", b"\xc3\xa9", b"x", b"f"],
+        b"",
+        &[("f", zzz)],
+    ); // C locale → \303\251
+}
+
 // 历史注记：原 X01–X04「遍历/PCRE 明确报错」断言已失效——遍历（traversal_*
 // 组）与 `-P`（pcre_* 组）均已实现并差分对照。
 

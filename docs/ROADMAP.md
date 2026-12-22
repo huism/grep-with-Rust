@@ -20,7 +20,7 @@ DONE 仅在该任务目标平台证据齐备时授予。
 
 | ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| M1-T1 | 参数解析全表（GNU getopt 兼容：排列、POSIXLY_CORRECT、`--`、连写、`-NUM` 简写、长选项、冲突检测、数值规则、GNU 文案含怪癖） | 高 | M0-T5 | 解析单测 + E/W/C 差分组全过 | tests/differential.rs, src/args.rs | L-DONE（D8 缩写、macOS VERIFY） |
+| M1-T1 | 参数解析全表（GNU getopt 兼容：排列、POSIXLY_CORRECT、`--`、连写、`-NUM` 简写、长选项、冲突检测、数值规则、GNU 文案含怪癖） | 高 | M0-T5 | 解析单测 + E/W/C 差分组全过 | tests/differential.rs, src/args.rs | L-DONE（D8 缩写已于 M4-T3 处置；macOS VERIFY） |
 | M1-T2 | 记录读取（\n/NUL、末行无换行、CRLF、分块不变性、读错传播、超长记录） | 高 | M0-T5 | T14/T16 + 读取器注入测试 | src/input.rs, cli.rs | L-DONE |
 | M1-T3 | BRE 引擎（反向引用、区间、最左最长、非法表达式报错） | 高 | M0-T5 | T09/M13 | src/engine/posix.rs | L-DONE |
 | M1-T4 | ERE 引擎与 `-o` 区间语义（零宽、非重叠、前进规则） | 高 | M1-T3 | T10/T11/M12/M14/W03 | engine 单测 + 差分 | L-DONE |
@@ -64,9 +64,9 @@ DONE 仅在该任务目标平台证据齐备时授予。
 | --- | --- | --- | --- | --- | --- | --- |
 | M4-T1 | `-P` PCRE2 依赖策略（CI libpcre2-dev / 构建探测 / 动态加载三选一）+ 实现；缺失时明确报错 | 高 | M1-T4 | 不静默降级；PCRE2 10.46 差分 | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE（D2 处置：dlopen `libpcre2-8.so.0` + 手写 extern + 选项位经验识别；左端优先/单模式计数/`-x` 锚定覆盖/UTF 随 locale/错误文案=pcre2 原文；边界：D15 非法编码记录归 M4-T2） |
 | M4-T2 | locale 全组：UTF-8 字符类/区间、`-i` Unicode 折叠（固定串路径与 PCRE CASELESS+UCP 评估）、`-w` Unicode 词构成、`LC_COLLATE`、**D15 非法编码记录分路径建模** | 中 | M2-T10 | UTF-8 locale 差分组（U 组已就位） | 差分（U 组扩展） | TODO（D15 探测数据已存档） |
-| M4-T3 | 选项交互全表复核 + 语法边缘归一化（D4 未配对 `{`、D8 长选项缩写、`*` 在组内等） | 中 | M2-* | 手册条目逐项映射 | 差分（待补） | TODO |
+| M4-T3 | 选项交互全表复核 + 语法边缘归一化（D4 未配对 `{`、D8 长选项缩写、`*` 在组内等） | 中 | M2-* | 手册条目逐项映射 | 差分 B/A/DA 组 + engine/args 单测 | L-DONE（D4/D7/D8 处置：`engine::normalize_ere` 两阶段管线模型（前导/非前导花括号、操作符链、锚后段族 ε/保留锚/退化、溢出小写错误）+ 模式去重 + getopt_long 缩写全规则（等价类/歧义消息/resolved-name/-u 警告）+ `-d` argmatch 与 locale quotearg；边界登记 D9 范围扩展（包装格式/`-f` 前缀/多错误发射）与 D16（锚后病理链式组合、`-o`/`-b` 分叉、大区间展开慢）；macOS VERIFY） |
 | M4-T4 | 差分扩充：重定向/伪终端/关闭读端、超长记录、属性与模糊测试（固定种子、最小失败转回归） | 中 | M1-T8 | 用例数增长、种子固定 | tests/ | 部分（基建+~120 用例已就位；模糊/属性 TODO） |
-| M4-T5 | 错误文案对齐（D9：regerror 码→GNU 文案映射；二进制消息 M3 联动） | 低 | M1-T7 | 差分 stderr 断言 | 差分 | TODO |
+| M4-T5 | 错误文案对齐（D9：regerror 码→GNU 文案映射；二进制消息 M3 联动） | 低 | M1-T7 | 差分 stderr 断言 | 差分 | TODO（M4-T3 范围扩展登记：包装格式 `invalid regular expression: ... (POSIX error N)` → 裸 GNU 文案、`-f` 来源 `{文件}:{行号}:` 前缀、多 stage-1 错误按模式序全部发射） |
 
 ## M5 验收
 

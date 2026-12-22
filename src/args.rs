@@ -9,10 +9,18 @@
 //!   argument -- 'c'` + Usage + rc2。
 //! - `-NUM` 简写：首字符为数字即上下文简写（atoi 式取前导数字、忽略尾部杂符），
 //!   剩余字符继续按短选项簇处理（实测 `-2n` ≡ `-C2 -n`）。
-//! - 长选项：仅精确名（缩写匹配未实现，差异 D9 登记）；`--opt=v` 或 `--opt v`；
-//!   `--color`/`--colour` 为可选值（仅 `=` 形式，getopt_long 语义）。
-//!   未知 → `unrecognized option '--X'` + Usage + rc2；缺参 →
-//!   `option '--X' requires an argument` + Usage + rc2。
+//! - 长选项：glibc getopt_long 语义（D8 处置，实测 + GNU 3.11 源码核对）：
+//!   精确名优先；否则按表序前缀匹配——唯一 → 采用；全部匹配同 handler 同
+//!   参数形态（glibc 等价折叠，如 --color/--colour、--fixed-regexp/
+//!   --fixed-strings）→ 采用首个；否则
+//!   `option '--X' is ambiguous; possibilities: '--a' '--b' ...` + Usage +
+//!   rc2（X 为完整 token 含 `=值`；列表排除与首匹配等价项）。
+//!   `--opt=v` 或 `--opt v`（值以 '-' 开头也照收）；可选值仅 `=` 形式。
+//!   未知 → `unrecognized option '--X'`（完整 token）+ Usage + rc2；
+//!   缺参 → `option '--{解析后全名}' requires an argument`；无参选项带值 →
+//!   `option '--{全名}' doesn't allow an argument`（均 + Usage + rc2）。
+//! - `-u`/`--unix-byte-offsets`：遗留选项，每次出现发
+//!   `warning: --unix-byte-offsets (-u) is obsolete`（-s/-q 不抑制）。
 //! - 匹配器互斥：{-E,-F,-G,-P} 中两个不同者 → `conflicting matchers specified`
 //!   rc2（同标志重复允许）。
 //! - `-m` 数值：strtoul 式（前导空白、符号；负数/溢出 → 无限大；尾部杂符 →
@@ -126,6 +134,9 @@ pub struct Settings {
     pub exclude_from: Vec<OsString>,
     pub help: bool,
     pub version: bool,
+    /// 解析期警告全文（不含 prog 前缀；GNU 实测：-u 遗留选项警告等，
+    /// 按出现序，-s/-q 不抑制；由调用层在其余输出前写入 stderr）。
+    pub warnings: Vec<String>,
 }
 
 impl Default for Settings {
@@ -166,16 +177,19 @@ impl Default for Settings {
             exclude_from: Vec::new(),
             help: false,
             version: false,
+            warnings: Vec::new(),
         }
     }
 }
 
-/// 解析错误：消息（不含 prog 前缀）、是否附加 Usage 行、退出码。
+/// 解析错误：消息（不含 prog 前缀）、是否附加 Usage 行、退出码、解析期
+/// 已发生的警告（GNU：getopt 序内先行发出，错误消息之前）。
 #[derive(Debug, Clone)]
 pub struct ParseError {
     pub message: String,
     pub usage: bool,
     pub code: i32,
+    pub warnings: Vec<String>,
 }
 
 impl ParseError {
@@ -184,6 +198,7 @@ impl ParseError {
             message: message.into(),
             usage,
             code: 2,
+            warnings: Vec::new(),
         }
     }
     fn with_code(message: impl Into<String>, usage: bool, code: i32) -> Self {
@@ -191,12 +206,29 @@ impl ParseError {
             message: message.into(),
             usage,
             code,
+            warnings: Vec::new(),
         }
     }
 }
 
 /// 解析 argv（不含程序名）。`posixly_correct` 来自环境变量存在性。
 pub fn parse(argv: &[OsString], posixly_correct: bool) -> Result<Settings, ParseError> {
+    // GNU 实测：getopt 序内警告（如 -u 遗留选项）先于错误消息发出——
+    // 无论解析成败，已收集警告随结果带出（调用层先行写 stderr）。
+    let mut warnings: Vec<String> = Vec::new();
+    let mut result = parse_inner(argv, posixly_correct, &mut warnings);
+    match &mut result {
+        Ok(s) => s.warnings = std::mem::take(&mut warnings),
+        Err(e) => e.warnings = std::mem::take(&mut warnings),
+    }
+    result
+}
+
+fn parse_inner(
+    argv: &[OsString],
+    posixly_correct: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Settings, ParseError> {
     let mut s = Settings::default();
     // 原始选项值（解析优先级在结尾统一消解）
     let mut opt_a: Option<u64> = None;
@@ -232,6 +264,7 @@ pub fn parse(argv: &[OsString], posixly_correct: bool) -> Result<Settings, Parse
                     &mut opt_a,
                     &mut opt_b,
                     &mut opt_c,
+                    warnings,
                 )?;
                 continue;
             }
@@ -254,6 +287,7 @@ pub fn parse(argv: &[OsString], posixly_correct: bool) -> Result<Settings, Parse
                         &mut opt_a,
                         &mut opt_b,
                         &mut opt_c,
+                        warnings,
                     )?;
                 }
                 i += 1;
@@ -269,6 +303,7 @@ pub fn parse(argv: &[OsString], posixly_correct: bool) -> Result<Settings, Parse
                 &mut opt_a,
                 &mut opt_b,
                 &mut opt_c,
+                warnings,
             )?;
             i += 1;
             continue;
@@ -295,6 +330,7 @@ pub fn parse(argv: &[OsString], posixly_correct: bool) -> Result<Settings, Parse
                 message: String::new(),
                 usage: true,
                 code: 2,
+                warnings: Vec::new(),
             });
         }
         let first = positionals.remove(0);
@@ -338,6 +374,10 @@ fn parse_shorthand_digits(digits: &[u8]) -> u64 {
     v
 }
 
+/// `-u`/`--unix-byte-offsets` 遗留选项警告（GNU 实测：每次出现一条；
+/// -s/-q 不抑制；源码 src/grep.c case 'u'）。
+const U_OPTION_OBSOLETE: &str = "warning: --unix-byte-offsets (-u) is obsolete";
+
 #[allow(clippy::too_many_arguments)]
 fn parse_short_cluster(
     bytes: &[u8],
@@ -348,6 +388,7 @@ fn parse_short_cluster(
     opt_a: &mut Option<u64>,
     opt_b: &mut Option<u64>,
     opt_c: &mut Option<u64>,
+    warnings: &mut Vec<String>,
 ) -> Result<(), ParseError> {
     let mut j = 0; // 簇体（不含前置 '-'）
     while j < bytes.len() {
@@ -462,6 +503,11 @@ fn parse_short_cluster(
                 /* GNU 遗留选项：Unix 上实测无效果，接受并忽略 */
                 j += 1;
             }
+            b'u' => {
+                /* GNU 实测：遗留选项——每次出现一条警告（-s/-q 不抑制） */
+                warnings.push(U_OPTION_OBSOLETE.to_string());
+                j += 1;
+            }
             b'T' => {
                 s.initial_tab = true;
                 j += 1;
@@ -524,6 +570,279 @@ fn apply_short_arg(
     Ok(())
 }
 
+/// 长选项参数形态（GNU long_options 表 has_arg）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    None,
+    Required,
+    Optional,
+}
+
+/// glibc getopt_long 等价折叠单位：同 (canon, kind) 的多个表项在缩写
+/// 消解时视为同一选项（GNU 3.11 实测：--col/--colo 解析、--f 歧义列表
+/// 排除 fixed-strings——fixed-regexp/fixed-strings 同 val 同形态）。
+#[derive(Debug, Clone, Copy)]
+struct LongOpt {
+    name: &'static str,
+    kind: ArgKind,
+    canon: &'static str,
+}
+
+/// GNU grep 3.11 src/grep.c `long_options` 声明序（源码核对 + 歧义列表
+/// 实测互证）。表序仅影响歧义列表枚举序（同列表候选必共享首字符）。
+const LONG_OPTS: &[LongOpt] = &[
+    LongOpt {
+        name: "basic-regexp",
+        kind: ArgKind::None,
+        canon: "bre",
+    },
+    LongOpt {
+        name: "extended-regexp",
+        kind: ArgKind::None,
+        canon: "ere",
+    },
+    LongOpt {
+        name: "fixed-regexp",
+        kind: ArgKind::None,
+        canon: "fixed",
+    },
+    LongOpt {
+        name: "fixed-strings",
+        kind: ArgKind::None,
+        canon: "fixed",
+    },
+    LongOpt {
+        name: "perl-regexp",
+        kind: ArgKind::None,
+        canon: "pcre",
+    },
+    LongOpt {
+        name: "after-context",
+        kind: ArgKind::Required,
+        canon: "after",
+    },
+    LongOpt {
+        name: "before-context",
+        kind: ArgKind::Required,
+        canon: "before",
+    },
+    LongOpt {
+        name: "binary-files",
+        kind: ArgKind::Required,
+        canon: "binary-files",
+    },
+    LongOpt {
+        name: "byte-offset",
+        kind: ArgKind::None,
+        canon: "byte-offset",
+    },
+    LongOpt {
+        name: "context",
+        kind: ArgKind::Required,
+        canon: "context",
+    },
+    LongOpt {
+        name: "color",
+        kind: ArgKind::Optional,
+        canon: "color",
+    },
+    LongOpt {
+        name: "colour",
+        kind: ArgKind::Optional,
+        canon: "color",
+    },
+    LongOpt {
+        name: "count",
+        kind: ArgKind::None,
+        canon: "count",
+    },
+    LongOpt {
+        name: "devices",
+        kind: ArgKind::Required,
+        canon: "devices",
+    },
+    LongOpt {
+        name: "directories",
+        kind: ArgKind::Required,
+        canon: "directories",
+    },
+    LongOpt {
+        name: "exclude",
+        kind: ArgKind::Required,
+        canon: "exclude",
+    },
+    LongOpt {
+        name: "exclude-from",
+        kind: ArgKind::Required,
+        canon: "exclude-from",
+    },
+    LongOpt {
+        name: "exclude-dir",
+        kind: ArgKind::Required,
+        canon: "exclude-dir",
+    },
+    LongOpt {
+        name: "file",
+        kind: ArgKind::Required,
+        canon: "file",
+    },
+    LongOpt {
+        name: "files-with-matches",
+        kind: ArgKind::None,
+        canon: "files-with-matches",
+    },
+    LongOpt {
+        name: "files-without-match",
+        kind: ArgKind::None,
+        canon: "files-without-match",
+    },
+    LongOpt {
+        name: "group-separator",
+        kind: ArgKind::Required,
+        canon: "group-separator",
+    },
+    LongOpt {
+        name: "help",
+        kind: ArgKind::None,
+        canon: "help",
+    },
+    LongOpt {
+        name: "include",
+        kind: ArgKind::Required,
+        canon: "include",
+    },
+    LongOpt {
+        name: "ignore-case",
+        kind: ArgKind::None,
+        canon: "ignore-case",
+    },
+    LongOpt {
+        name: "no-ignore-case",
+        kind: ArgKind::None,
+        canon: "no-ignore-case",
+    },
+    LongOpt {
+        name: "initial-tab",
+        kind: ArgKind::None,
+        canon: "initial-tab",
+    },
+    LongOpt {
+        name: "label",
+        kind: ArgKind::Required,
+        canon: "label",
+    },
+    LongOpt {
+        name: "line-buffered",
+        kind: ArgKind::None,
+        canon: "line-buffered",
+    },
+    LongOpt {
+        name: "line-number",
+        kind: ArgKind::None,
+        canon: "line-number",
+    },
+    LongOpt {
+        name: "line-regexp",
+        kind: ArgKind::None,
+        canon: "line-regexp",
+    },
+    LongOpt {
+        name: "max-count",
+        kind: ArgKind::Required,
+        canon: "max-count",
+    },
+    LongOpt {
+        name: "no-filename",
+        kind: ArgKind::None,
+        canon: "no-filename",
+    },
+    LongOpt {
+        name: "no-group-separator",
+        kind: ArgKind::None,
+        canon: "no-group-separator",
+    },
+    LongOpt {
+        name: "no-messages",
+        kind: ArgKind::None,
+        canon: "no-messages",
+    },
+    LongOpt {
+        name: "null",
+        kind: ArgKind::None,
+        canon: "null",
+    },
+    LongOpt {
+        name: "null-data",
+        kind: ArgKind::None,
+        canon: "null-data",
+    },
+    LongOpt {
+        name: "only-matching",
+        kind: ArgKind::None,
+        canon: "only-matching",
+    },
+    LongOpt {
+        name: "quiet",
+        kind: ArgKind::None,
+        canon: "quiet",
+    },
+    LongOpt {
+        name: "recursive",
+        kind: ArgKind::None,
+        canon: "recursive",
+    },
+    LongOpt {
+        name: "dereference-recursive",
+        kind: ArgKind::None,
+        canon: "dereference-recursive",
+    },
+    LongOpt {
+        name: "regexp",
+        kind: ArgKind::Required,
+        canon: "regexp",
+    },
+    LongOpt {
+        name: "invert-match",
+        kind: ArgKind::None,
+        canon: "invert-match",
+    },
+    LongOpt {
+        name: "silent",
+        kind: ArgKind::None,
+        canon: "quiet",
+    },
+    LongOpt {
+        name: "text",
+        kind: ArgKind::None,
+        canon: "text",
+    },
+    LongOpt {
+        name: "binary",
+        kind: ArgKind::None,
+        canon: "binary",
+    },
+    LongOpt {
+        name: "unix-byte-offsets",
+        kind: ArgKind::None,
+        canon: "unix-byte-offsets",
+    },
+    LongOpt {
+        name: "version",
+        kind: ArgKind::None,
+        canon: "version",
+    },
+    LongOpt {
+        name: "with-filename",
+        kind: ArgKind::None,
+        canon: "with-filename",
+    },
+    LongOpt {
+        name: "word-regexp",
+        kind: ArgKind::None,
+        canon: "word-regexp",
+    },
+];
+
 #[allow(clippy::too_many_arguments)]
 fn parse_long(
     argv: &[OsString],
@@ -533,10 +852,13 @@ fn parse_long(
     opt_a: &mut Option<u64>,
     opt_b: &mut Option<u64>,
     opt_c: &mut Option<u64>,
+    warnings: &mut Vec<String>,
 ) -> Result<usize, ParseError> {
     let arg = &argv[i];
     let bytes = arg.as_bytes();
-    // bytes 以 "--" 开头
+    // bytes 以 "--" 开头；token 为完整原文（含 `=值`）——glibc 实测：
+    // 歧义/未知消息回显完整 token（`--excl=x` → `option '--excl=x' ...`）
+    let token = String::from_utf8_lossy(&bytes[2..]).into_owned();
     let (name, attached): (&[u8], Option<&[u8]>) = match bytes[2..].iter().position(|&b| b == b'=')
     {
         Some(p) => (&bytes[2..2 + p], Some(&bytes[2 + p + 1..])),
@@ -544,54 +866,87 @@ fn parse_long(
     };
     let name_str = String::from_utf8_lossy(name).into_owned();
 
-    // 需要独立值（= 或下一个 argv）的长选项
-    let needs_value = matches!(
-        name_str.as_str(),
-        "regexp"
-            | "file"
-            | "max-count"
-            | "before-context"
-            | "after-context"
-            | "context"
-            | "label"
-            | "binary-files"
-            | "directories"
-            | "devices"
-            | "include"
-            | "exclude"
-            | "exclude-from"
-            | "exclude-dir"
-            | "group-separator"
-    );
-    // getopt_long 语义：值可来自下一 argv（空格形式）——该参数被消费，
-    // 不再作为位置参数处理（N04 差分发现修复）；以 '-' 开头的值也按原样
-    // 消费（GNU 实测：`--label -n` → label="-n"，无 unrecognized 报错）。
-    let mut consumed = 1usize;
-    let value: Option<Vec<u8>> = if let Some(v) = attached {
-        Some(v.to_vec())
-    } else if needs_value {
-        if i + 1 < argv.len() {
-            consumed = 2;
-            Some(argv[i + 1].as_bytes().to_vec())
-        } else {
+    // glibc getopt_long 消解（实测 + GNU 3.11 源码核对）：精确名优先；
+    // 否则按表序前缀匹配；全部匹配同 (canon, kind) → 等价折叠取首个；
+    // 否则歧义（列表排除与首匹配等价项，首匹配保留）。
+    let mut matches: Vec<usize> = Vec::new();
+    if let Some(idx) = LONG_OPTS.iter().position(|o| o.name == name_str.as_str()) {
+        matches.push(idx);
+    } else {
+        for (idx, o) in LONG_OPTS.iter().enumerate() {
+            if o.name.starts_with(name_str.as_str()) {
+                matches.push(idx);
+            }
+        }
+    }
+    let entry: &LongOpt = match matches.len() {
+        0 => {
             return Err(ParseError::msg(
-                format!("option '--{name_str}' requires an argument"),
+                format!("unrecognized option '--{token}'"),
                 true,
             ));
         }
-    } else {
-        // getopt_long 语义：可选值选项（--color/--colour）仅经 `=` 形式
-        // 附带值；无 `=` 时为 None（值不取下一个 argv）。
-        None
+        1 => &LONG_OPTS[matches[0]],
+        _ => {
+            let first = &LONG_OPTS[matches[0]];
+            let equiv = |idx: usize| {
+                let o = &LONG_OPTS[idx];
+                o.kind == first.kind && o.canon == first.canon
+            };
+            if matches.iter().all(|&idx| equiv(idx)) {
+                first
+            } else {
+                let mut list: Vec<String> = Vec::new();
+                for (n, &idx) in matches.iter().enumerate() {
+                    if n > 0 && equiv(idx) {
+                        continue;
+                    }
+                    list.push(format!("'--{}'", LONG_OPTS[idx].name));
+                }
+                return Err(ParseError::msg(
+                    format!(
+                        "option '--{token}' is ambiguous; possibilities: {}",
+                        list.join(" ")
+                    ),
+                    true,
+                ));
+            }
+        }
     };
-    if needs_value && value.is_none() {
-        return Err(ParseError::msg(
-            format!("option '--{name_str}' requires an argument"),
-            true,
-        ));
-    }
+    let resolved = entry.name;
 
-    match name_str.as_str() {
+    // getopt_long 语义：必需值可来自下一 argv（空格形式）——该参数被消费，
+    // 不再作为位置参数处理（N04 差分发现修复）；以 '-' 开头的值也按原样
+    // 消费（GNU 实测：`--label -n` → label="-n"）。可选值仅 `=` 形式。
+    let mut consumed = 1usize;
+    let value: Option<Vec<u8>> = match entry.kind {
+        ArgKind::None => {
+            if attached.is_some() {
+                return Err(ParseError::msg(
+                    format!("option '--{resolved}' doesn't allow an argument"),
+                    true,
+                ));
+            }
+            None
+        }
+        ArgKind::Required => match attached {
+            Some(v) => Some(v.to_vec()),
+            None => {
+                if i + 1 < argv.len() {
+                    consumed = 2;
+                    Some(argv[i + 1].as_bytes().to_vec())
+                } else {
+                    return Err(ParseError::msg(
+                        format!("option '--{resolved}' requires an argument"),
+                        true,
+                    ));
+                }
+            }
+        },
+        ArgKind::Optional => attached.map(|v| v.to_vec()),
+    };
+
+    match resolved {
         "extended-regexp" => {
             matcher_letters.push('E');
             s.kind = Kind::Ere;
@@ -600,7 +955,7 @@ fn parse_long(
             matcher_letters.push('G');
             s.kind = Kind::Bre;
         }
-        "fixed-strings" => {
+        "fixed-strings" | "fixed-regexp" => {
             matcher_letters.push('F');
             s.kind = Kind::Fixed;
         }
@@ -681,12 +1036,9 @@ fn parse_long(
                 None => s.color_when = Some(b"auto".to_vec()),
             }
         }
-        other => {
-            return Err(ParseError::msg(
-                format!("unrecognized option '--{other}'"),
-                true,
-            ));
-        }
+        "binary" => {}
+        "unix-byte-offsets" => warnings.push(U_OPTION_OBSOLETE.to_string()),
+        other => unreachable!("long option table entry not handled: {other}"),
     }
     Ok(i + consumed)
 }
@@ -754,21 +1106,160 @@ fn parse_context_arg(value: &[u8]) -> Result<u64, ParseError> {
     Ok(n)
 }
 
-fn parse_dir_action(value: &[u8], opt: &str) -> Result<DirAction, ParseError> {
-    match value {
-        b"read" => Ok(DirAction::Read),
-        b"recurse" => Ok(DirAction::Recurse),
-        b"skip" => Ok(DirAction::Skip),
-        _ => Err(ParseError::with_code(
-            format!(
-                "invalid argument '{}' for '{}'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'",
-                String::from_utf8_lossy(value),
-                opt
-            ),
-            true,
-            1, // GNU 实测：-d 非法值 rc=1（与 -D 的 rc=2 不一致，如实复现）
-        )),
+/// GNU gnulib quotearg `locale_quoting_style` 实测处置（lib/quotearg.c 源码
+/// 核对 + 字节对照，D8 附带）：
+/// - 外Quote：UTF-8 locale → ‘（U+2018）/’（U+2019）；否则 ASCII '。
+/// - 值内右 quote 子序列 → `\` + 右 quote（ASCII ' 在 UTF-8 locale 下非
+///   右 quote → 原样）。
+/// - `\\` → `\\`；\a\b\f\n\r\t\v → 命定转义；其余不可打印 → 三位八进制
+///   `\ooo`（逐字节）；可打印 ASCII（0x20..0x7e）→ 原样。
+/// - UTF-8 locale：合法多字节序列（iswprint 可打印假设——病态控制宽字符
+///   分叉登记）→ 原样；非法/不完整字节 → 逐字节八进制。
+/// - 单字节 locale（C/POSIX）：≥ 0x80 与控制字节一律八进制。
+fn quote_locale(value: &[u8]) -> Vec<u8> {
+    let utf8 = crate::engine::pcre::locale_is_utf8();
+    let (left, right): (&[u8], &[u8]) = if utf8 {
+        ("\u{2018}".as_bytes(), "\u{2019}".as_bytes())
+    } else {
+        (b"'", b"'")
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(value.len() + 8);
+    out.extend_from_slice(left);
+    let mut i = 0;
+    while i < value.len() {
+        // 右 quote 子序列 → 反斜杠转义
+        if value.len() - i >= right.len() && &value[i..i + right.len()] == right {
+            out.push(b'\\');
+            out.extend_from_slice(right);
+            i += right.len();
+            continue;
+        }
+        let c = value[i];
+        let esc: Option<&str> = match c {
+            0x07 => Some("\\a"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x0B => Some("\\v"),
+            b'\\' => Some("\\\\"),
+            _ => None,
+        };
+        if let Some(e) = esc {
+            out.extend_from_slice(e.as_bytes());
+            i += 1;
+            continue;
+        }
+        if (0x20..0x7f).contains(&c) {
+            // 可打印 ASCII（' ' 已由右 quote 分支处理）
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if utf8 && c >= 0x80 {
+            // UTF-8 多字节解码：合法 → 原样；非法/不完整 → 逐字节八进制
+            match utf8_len(value, i) {
+                Some(n) => {
+                    out.extend_from_slice(&value[i..i + n]);
+                    i += n;
+                }
+                None => {
+                    write_octal(&mut out, c);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // 控制字节 / DEL / 单字节 locale 的 ≥0x80 → 八进制
+        write_octal(&mut out, c);
+        i += 1;
     }
+    out.extend_from_slice(right);
+    out
+}
+
+/// UTF-8 序列长度（自 `i`）：合法完整序列 → Some(len)；非法/不完整/
+/// 过long/SUR → None（glibc mbrtowc EILSEQ/EINVAL 路径近似：该字节八进制）。
+fn utf8_len(p: &[u8], i: usize) -> Option<usize> {
+    let b0 = p[i];
+    let n = if b0 < 0x80 {
+        1
+    } else if b0 & 0xE0 == 0xC0 {
+        2
+    } else if b0 & 0xF0 == 0xE0 {
+        3
+    } else if b0 & 0xF8 == 0xF0 {
+        4
+    } else {
+        return None;
+    };
+    if i + n > p.len() {
+        return None;
+    }
+    // 后续字节须为 10xxxxxx
+    for &b in &p[i + 1..i + n] {
+        if b & 0xC0 != 0x80 {
+            return None;
+        }
+    }
+    // 过long/SUR 形式拒绝（glibc mbrtowc EILSEQ 近似）
+    match n {
+        2 if b0 < 0xC2 => return None,
+        3 if b0 == 0xE0 && p[i + 1] < 0xA0 => return None,
+        3 if b0 == 0xED && p[i + 1] >= 0xA0 => return None, // SUR
+        4 if b0 < 0xF1 => return None,
+        4 if b0 == 0xF4 && p[i + 1] >= 0x90 => return None,
+        _ => {}
+    }
+    Some(n)
+}
+
+fn write_octal(out: &mut Vec<u8>, c: u8) {
+    out.push(b'\\');
+    out.push(b'0' + (c >> 6));
+    out.push(b'0' + ((c >> 3) & 7));
+    out.push(b'0' + (c & 7));
+}
+
+/// `-d`/`--directories` 动作解析：GNU argmatch 语义（lib/argmatch.c 源码
+/// 核对 + 实测）——精确匹配优先（表序）；否则前缀匹配：唯一 → 采用；
+/// 多个 → `ambiguous argument`；零个 → `invalid argument`。消息引用风格
+/// 随 locale（`quote_locale`）；附 `Valid arguments are:` 列表；rc1 + Usage。
+fn parse_dir_action(value: &[u8], opt: &str) -> Result<DirAction, ParseError> {
+    const ARGS: [&[u8]; 3] = [b"read", b"recurse", b"skip"];
+    let action = |i: usize| match i {
+        0 => DirAction::Read,
+        1 => DirAction::Recurse,
+        _ => DirAction::Skip,
+    };
+    for (i, a) in ARGS.iter().enumerate() {
+        if *a == value {
+            return Ok(action(i));
+        }
+    }
+    let prefixes: Vec<usize> = (0..ARGS.len())
+        .filter(|&i| ARGS[i].starts_with(value))
+        .collect();
+    let kind = match prefixes.len() {
+        1 => return Ok(action(prefixes[0])),
+        0 => "invalid",
+        _ => "ambiguous",
+    };
+    let q = |v: &[u8]| String::from_utf8_lossy(&quote_locale(v)).into_owned();
+    let opt_q = quote_locale(opt.as_bytes());
+    Err(ParseError::with_code(
+        format!(
+            "{kind} argument {} for {}\nValid arguments are:\n  - {}\n  - {}\n  - {}",
+            q(value),
+            String::from_utf8_lossy(&opt_q),
+            q(ARGS[0]),
+            q(ARGS[1]),
+            q(ARGS[2]),
+        ),
+        true,
+        1, // GNU 实测：-d 非法值 rc=1（与 -D 的 rc=2 不一致，如实复现）
+    ))
 }
 
 fn parse_device_action(value: &[u8]) -> Result<DirAction, ParseError> {
@@ -930,19 +1421,76 @@ mod tests {
 
     #[test]
     fn d_and_d_errors() {
+        // 单元进程未 setlocale → C codeset → ASCII 引号（GNU 实测：引用风格
+        // 随 locale，LC_ALL=C → '；UTF-8 → ‘ ’，见 quote_locale）。
         let e = p(&["-d", "bogus", "x"]).unwrap_err();
         assert_eq!(e.code, 1); // GNU 实测怪癖
         assert!(
             e.message
-                .contains("invalid argument 'bogus' for '--directories'")
+                .contains("invalid argument 'bogus' for '--directories'"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message
+                .contains("Valid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'")
         );
         let e = p(&["-D", "bogus", "x"]).unwrap_err();
         assert_eq!(e.code, 2);
         assert!(e.message.contains("unknown devices method"));
+    }
+
+    #[test]
+    fn d_argmatch_abbreviation() {
+        // GNU argmatch 语义：唯一前缀接受；多前缀 ambiguous（rc1）；精确优先。
         assert_eq!(
-            p(&["-d", "skip", "x"]).unwrap().directories,
-            DirAction::Skip
+            p(&["-d", "rec", "x"]).unwrap().directories,
+            DirAction::Recurse
         );
+        // `rea` 仅是 "read" 的前缀（"rec" ≠ "rea"，GNU strncmp 语义实测一致）
+        assert_eq!(p(&["-d", "rea", "x"]).unwrap().directories, DirAction::Read);
+        assert_eq!(p(&["-d", "s", "x"]).unwrap().directories, DirAction::Skip);
+        assert_eq!(
+            p(&["-d", "read", "x"]).unwrap().directories,
+            DirAction::Read
+        );
+        for bad in ["r", "", "re"] {
+            let e = p(&["-d", bad, "x"]).unwrap_err();
+            assert_eq!(e.code, 1);
+            assert!(
+                e.message
+                    .contains(&format!("ambiguous argument '{bad}' for '--directories'")),
+                "{}",
+                e.message
+            );
+        }
+        // 大小写敏感（GNU 实测：READ → invalid）
+        let e = p(&["-d", "READ", "x"]).unwrap_err();
+        assert_eq!(e.code, 1);
+        assert!(
+            e.message
+                .contains("invalid argument 'READ' for '--directories'")
+        );
+    }
+
+    #[test]
+    fn quote_locale_rules() {
+        // C locale（单元进程默认）：可打印 ASCII 原样；控制/高位字节八进制；
+        // 右 quote（ASCII '）反斜杠转义；\\ 加倍；命定转义。
+        let q = |v: &[u8]| String::from_utf8_lossy(&quote_locale(v)).into_owned();
+        assert_eq!(q(b"read"), "'read'");
+        assert_eq!(q(b"a'b"), "'a\\'b'");
+        assert_eq!(q(b"a\\b"), "'a\\\\b'");
+        assert_eq!(q(b"\x01"), "'\\001'");
+        assert_eq!(q(b"\x7f"), "'\\177'");
+        assert_eq!(q(b"\n"), "'\\n'");
+        assert_eq!(q(b"\t"), "'\\t'");
+        assert_eq!(q("é".as_bytes()), "'\\303\\251'"); // C locale 逐字节八进制
+        assert_eq!(q(b"{}"), "'{}'");
+        assert_eq!(q(b"\""), "'\"'");
+        assert_eq!(q(b"'x"), "'\\'x'");
+        assert_eq!(q(b"x'"), "'x\\''");
+        assert_eq!(q(b""), "''");
     }
 
     #[test]
