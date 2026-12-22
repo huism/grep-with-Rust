@@ -92,6 +92,27 @@ GREP_PROMPT.md、PROGRESS、ROADMAP、COMPATIBILITY → 检查 Git 工作树（�
 并记录下一条命令。未实际开新会话的演练须明确记录为**仓库内模拟演练**
 （M5-T5 验收要求）。
 
+## 内存安全工具（GREP_PROMPT §6 条件项——实测 2026-12-23）
+
+- **Miri**（nightly，用户级组件 `rustup component add --toolchain nightly
+  miri`）：适用面 = 纯 Rust 逻辑层；FFI 边界函数不在 Miri 支持内。
+  ```sh
+  cargo +nightly miri test --lib engine::tests::normalize   # 16 例通过
+  cargo +nightly miri test --lib color::                    # 5 例通过
+  ```
+  `args::` 前 6 例通过后 `d_and_d_errors` 触及 libc `nl_langinfo`——
+  Miri 报 "can't call foreign function"（FFI 边界，非 UB 发现）；
+  引擎/FFI 依赖测试不适用（依据记录于 PROGRESS 批次 S）。
+- **ASAN**（原生依赖边界 = `native/posix.c` 垫片）：
+  ```sh
+  RUSTFLAGS="-Zsanitizer=address" CFLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+    cargo +nightly test --lib engine::posix                 # 15 例边界测试通过
+  ```
+  生效核验：测试二进制 `nm | grep -c __asan` > 0 且垫片目标文件含 asan
+  符号。**注意**：单测二进制与垫片对象在 build script OUT_DIR
+  （`target/debug/build/grep-rs/*/out/`）而非 `deps/`——查错目录会误判
+  「未生效」。
+
 ## 正则后端与平台分支
 
 - BRE/ERE → 平台 libc 的 POSIX `regcomp/regexec`（最左最长、反向引用）；
