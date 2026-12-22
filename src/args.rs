@@ -39,6 +39,8 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
+use crate::color;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// 缺省 BRE（GNU grep 默认）。
@@ -47,8 +49,17 @@ pub enum Kind {
     Ere,
     /// `-F` 固定字符串。
     Fixed,
-    /// `-P` PCRE：本项目未实现（M4-T1），runner 明确报错，绝不静默降级。
+    /// `-P` PCRE：dlopen `libpcre2-8.so.0`（M4-T1）；缺失时明确报错，
+    /// 绝不静默降级。
     Pcre,
+}
+
+/// GNU case 'f'/'--file'：解析循环内即读文件内容；失败（缺失/权限/读错）
+/// → die `{prog}: {文件字节}: {strerror}` rc2（-s 不抑制、先于 help——
+/// 实测 `--help -f nofile` → rc2；`grep -f /tmp` → `Is a directory`）。
+fn read_pattern_file(path: &[u8]) -> Result<Vec<u8>, ParseError> {
+    std::fs::read(std::ffi::OsStr::from_bytes(path))
+        .map_err(|e| ParseError::die_raw(path, &crate::runner::os_strerror(&e)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +94,16 @@ pub enum GroupSep {
     None,
 }
 
-/// 模式来源（按 argv 顺序累积；`-f` 文件在 runner 阶段读取）。
+/// 模式来源（按 argv 顺序累积）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternSource {
     /// `-e PAT` 或唯一的位置模式。
     Inline(Vec<u8>),
-    /// `-f FILE`；FILE 为 `-` 时从标准输入读取。
-    File(OsString),
+    /// `-f FILE`。GNU 在 getopt 循环内读取文件内容（缺失/读失败 → die
+    /// `{prog}: {文件}: {strerror}` rc2，-s 不抑制、先于 help——实测
+    /// `--help -f nofile` → rc2），故解析期即读取存 `data`。
+    /// `data == None` 为 `-`（stdin；runner 阶段读取——既有时序语义保持）。
+    File(OsString, Option<Vec<u8>>),
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +201,9 @@ impl Default for Settings {
 #[derive(Debug, Clone)]
 pub struct ParseError {
     pub message: String,
+    /// 原始字节消息（`Some` 时替代 `message` 输出——D13 原则：非 UTF-8
+    /// 路径诊断字节精确；GNU die `%s` optarg 语义）。
+    pub raw: Option<Vec<u8>>,
     pub usage: bool,
     pub code: i32,
     pub warnings: Vec<String>,
@@ -196,6 +213,7 @@ impl ParseError {
     fn msg(message: impl Into<String>, usage: bool) -> Self {
         Self {
             message: message.into(),
+            raw: None,
             usage,
             code: 2,
             warnings: Vec::new(),
@@ -204,8 +222,23 @@ impl ParseError {
     fn with_code(message: impl Into<String>, usage: bool, code: i32) -> Self {
         Self {
             message: message.into(),
+            raw: None,
             usage,
             code,
+            warnings: Vec::new(),
+        }
+    }
+    /// GNU die(EXIT_TROUBLE, errno, "%s", optarg) 形态：
+    /// `{路径字节}: {strerror}` rc2（-s 不抑制——die 非 suppressible）。
+    fn die_raw(path: &[u8], strerror: &str) -> Self {
+        let mut raw = path.to_vec();
+        raw.extend_from_slice(b": ");
+        raw.extend_from_slice(strerror.as_bytes());
+        Self {
+            message: String::new(),
+            raw: Some(raw),
+            usage: false,
+            code: 2,
             warnings: Vec::new(),
         }
     }
@@ -328,6 +361,7 @@ fn parse_inner(
             // GNU：无模式 → 仅 Usage + Try 两行，rc2（无附加消息）
             return Err(ParseError {
                 message: String::new(),
+                raw: None,
                 usage: true,
                 code: 2,
                 warnings: Vec::new(),
@@ -556,9 +590,17 @@ fn apply_short_arg(
         b'e' => s
             .pattern_sources
             .push(PatternSource::Inline(value.to_vec())),
-        b'f' => s
-            .pattern_sources
-            .push(PatternSource::File(OsStringExt::from_vec(value.to_vec()))),
+        b'f' => {
+            let path = value.to_vec();
+            // GNU case 'f'：循环内即读（`-` 除外——stdin 归 runner）
+            let data = if value == b"-" {
+                None
+            } else {
+                Some(read_pattern_file(&path)?)
+            };
+            s.pattern_sources
+                .push(PatternSource::File(OsStringExt::from_vec(path), data));
+        }
         b'm' => s.max_count = Some(parse_max_count(value)?),
         b'A' => *opt_a = Some(parse_context_arg(value)?),
         b'B' => *opt_b = Some(parse_context_arg(value)?),
@@ -966,9 +1008,16 @@ fn parse_long(
         "regexp" => s
             .pattern_sources
             .push(PatternSource::Inline(value.unwrap())),
-        "file" => s
-            .pattern_sources
-            .push(PatternSource::File(OsStringExt::from_vec(value.unwrap()))),
+        "file" => {
+            let path = value.unwrap().to_vec();
+            let data = if &path == b"-" {
+                None
+            } else {
+                Some(read_pattern_file(&path)?)
+            };
+            s.pattern_sources
+                .push(PatternSource::File(OsStringExt::from_vec(path), data));
+        }
         "ignore-case" => s.ignore_case = true,
         "no-ignore-case" => s.ignore_case = false,
         "word-regexp" => s.word_regexp = true,
@@ -1027,12 +1076,15 @@ fn parse_long(
         "group-separator" => s.group_sep = GroupSep::Custom(value.unwrap()),
         "no-group-separator" => s.group_sep = GroupSep::None,
         "color" | "colour" => {
-            // 实测：非法值 → GNU 打印帮助并 rc0（怪癖，结构复现：置 help 标志）
+            // 实测（probeC1 C31–C39）：值大小写不敏感别名——
+            // always/yes/force → 恒着色；never/no/none → 恒不着色；
+            // auto/tty/if-tty → auto；非法 → show_help → 帮助 + rc0
+            //（怪癖；解析错误仍优先——help 于循环后检查）。
             match attached {
-                Some(v) if v == b"always" || v == b"never" || v == b"auto" => {
-                    s.color_when = Some(v.to_vec());
-                }
-                Some(_) => s.help = true,
+                Some(v) => match color::parse_when(v) {
+                    Some(_) => s.color_when = Some(v.to_vec()),
+                    None => s.help = true,
+                },
                 None => s.color_when = Some(b"auto".to_vec()),
             }
         }
@@ -1595,7 +1647,58 @@ mod tests {
 
     #[test]
     fn pattern_sources_accumulate() {
-        let s = p(&["-e", "a", "-f", "pf", "-e", "b"]).unwrap();
+        // GNU 解析循环内即读 -f 文件（缺失 → die rc2——另有测试）；此处用
+        // `-`（stdin，不预读）验证来源累积序。
+        let s = p(&["-e", "a", "-f", "-", "-e", "b"]).unwrap();
         assert_eq!(s.pattern_sources.len(), 3);
+        assert!(matches!(
+            &s.pattern_sources[1],
+            PatternSource::File(p, None) if p.as_bytes() == b"-"
+        ));
+    }
+
+    #[test]
+    fn color_when_aliases_and_bogus() {
+        // GNU 实测（probeC1 C31–C39）：值大小写不敏感别名；非法 → 帮助 + rc0
+        //（结构复现——文本 D10 有意差异）；无值 → auto。
+        for v in [
+            "--color=always",
+            "--color=ALWAYS",
+            "--color=yes",
+            "--color=force",
+            "--color=never",
+            "--color=NO",
+            "--color=none",
+            "--color=auto",
+            "--color=tty",
+            "--color=if-tty",
+            "--color",
+            "--colour=always",
+        ] {
+            let s = p(&[v, "x"]).unwrap_or_else(|e| panic!("{v}: {e:?}"));
+            assert!(!s.help, "{v}");
+            assert!(s.color_when.is_some(), "{v}");
+        }
+        for v in ["--color=bogus", "--color=", "--color=ALWAYSX"] {
+            let s = p(&[v, "x"]).unwrap_or_else(|e| panic!("{v}: {e:?}"));
+            assert!(s.help, "{v} → 帮助");
+        }
+        // 解析错误仍优先（GNU：--help --bogus → rc2 同型）
+        assert!(p(&["--color=bogus", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn pattern_file_missing_dies_before_help() {
+        // GNU 实测：-f 缺失 → die `{prog}: {file}: {strerror}` rc2，
+        // **先于** --help/--color=bogus（解析循环内即读）；-s 不抑制。
+        let e = p(&["--help", "-f", "grep-rs-nofile-xyz"]).unwrap_err();
+        assert_eq!(e.code, 2);
+        assert!(!e.usage);
+        let raw = e.raw.expect("die 形态为原始字节消息");
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.starts_with("grep-rs-nofile-xyz: "), "{text}");
+        assert!(text.ends_with("No such file or directory"), "{text}");
+        // 帮助标志已置但错误先行（GNU：die 于循环内退出）
+        // ——解析即 Err，help 无处生效。
     }
 }

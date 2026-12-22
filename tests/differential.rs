@@ -95,8 +95,21 @@ fn run_one_locale(
     cwd: &Path,
     locale: &str,
 ) -> RunResult {
-    let mut child = Command::new(prog)
-        .args(args.iter().map(|a| OsStr::from_bytes(a)))
+    run_one_env(prog, args, stdin, cwd, locale, &[])
+}
+
+/// run_one_locale + 附加环境变量注入（M2-T12 color 组：GREP_COLORS/
+/// GREP_COLOR/TERM 等；覆盖同名基础变量——env 设置序在基础变量之后）。
+fn run_one_env(
+    prog: &Path,
+    args: &[&[u8]],
+    stdin: &[u8],
+    cwd: &Path,
+    locale: &str,
+    extra: &[(&str, &str)],
+) -> RunResult {
+    let mut cmd = Command::new(prog);
+    cmd.args(args.iter().map(|a| OsStr::from_bytes(a)))
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -104,7 +117,11 @@ fn run_one_locale(
         .env("TERM", "dumb")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .spawn()
         .unwrap_or_else(|e| panic!("spawn {:?}: {e}", prog));
 
@@ -2176,6 +2193,116 @@ fn diff_case_locale(id: &str, locale: &str, args: &[&[u8]], stdin: &[u8]) {
     assert_runs_same(id, &arg_refs, stdin, &ours, &theirs, &refg);
 }
 
+/// 附加环境差分用例（M2-T12：GREP_COLORS/GREP_COLOR/TERM 注入；
+/// 文件夹具 + stdin 同 diff_case）。
+fn diff_case_env(
+    id: &str,
+    args: &[&[u8]],
+    stdin: &[u8],
+    files: &[(&str, &[u8])],
+    extra: &[(&str, &str)],
+) {
+    let tmp = TempDir::new(id);
+    for (name, content) in files {
+        std::fs::write(tmp.0.join(name), content).unwrap_or_else(|e| panic!("fixture {name}: {e}"));
+    }
+    let arg_refs: Vec<&[u8]> = args.to_vec();
+    let ours = run_one_env(
+        Path::new(our_binary()),
+        &arg_refs,
+        stdin,
+        &tmp.0,
+        "C",
+        extra,
+    );
+    let refg = find_reference();
+    let theirs = run_one_env(&refg, &arg_refs, stdin, &tmp.0, "C", extra);
+    assert_runs_same(id, &arg_refs, stdin, &ours, &theirs, &refg);
+}
+
+/// pty 差分用例（M2-T12 auto 模式）：两侧同经 `script -q -c CMD /dev/null`
+/// 伪终端运行、合并捕获逐字节比较（pty `\r\n` 转换两侧一致）。rc 经命令
+/// 尾附 `echo GREP_RC=$?` 比较（本机 script 不传播子进程 rc——实测恒 0；
+/// 管道用例取管道尾 rc，两侧同型）。`cmd` 为 shell 命令模板（`{PROG}`
+/// 占位程序路径，参数含 shell 元字符时自行加引号）。
+/// 注意：pty 下 GNU stdout 行缓冲而本方 BufWriter——**混合 stdout/stderr
+/// 用例禁入本组**（交织不定；交织语义由管道组覆盖）。script 不可用时
+/// 软跳过（环境依赖工具，非参照依赖）。
+fn diff_case_pty(id: &str, envs: &[&str], cmd: &str, files: &[(&str, &[u8])]) {
+    let have_script = Command::new("script")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !have_script {
+        eprintln!("pty 差分 {id}: script(1) 不可用——软跳过");
+        return;
+    }
+    let tmp = TempDir::new(id);
+    for (name, content) in files {
+        std::fs::write(tmp.0.join(name), content).unwrap_or_else(|e| panic!("fixture {name}: {e}"));
+    }
+    let cmd_for = |prog: &str| -> String {
+        let mut c = String::from("env");
+        for e in envs {
+            c.push(' ');
+            c.push_str(e);
+        }
+        c.push(' ');
+        c.push_str(&cmd.replace("{PROG}", &format!("'{}'", prog)));
+        c.push_str(" ; echo GREP_RC=$?");
+        c
+    };
+    let run_pty = |prog: &str| -> (Vec<u8>, Vec<u8>) {
+        let mut child = Command::new("script")
+            .args(["-q", "-c", &cmd_for(prog), "/dev/null"])
+            .current_dir(&tmp.0)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("script spawn: {e}"));
+        let mut out = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("piped")
+            .read_to_end(&mut out)
+            .expect("read script stdout");
+        let mut serr = Vec::new();
+        child
+            .stderr
+            .take()
+            .expect("piped")
+            .read_to_end(&mut serr)
+            .expect("read script stderr");
+        let _ = child.wait();
+        (out, serr)
+    };
+    let (our_out, our_err) = run_pty(&our_binary().to_string_lossy());
+    let refg = find_reference();
+    let (their_out, their_err) = run_pty(&refg.to_string_lossy());
+    let our_out = normalize(&our_out, Path::new(our_binary()));
+    let their_out = normalize(&their_out, &refg);
+    let ctx = format!(
+        "pty 用例 {id}: envs={envs:?} cmd={cmd}\n参照: [{:?}]\n本方: [{:?}]",
+        String::from_utf8_lossy(&their_out),
+        String::from_utf8_lossy(&our_out)
+    );
+    assert_eq!(our_out, their_out, "pty stdout 差异\n{ctx}");
+    assert!(
+        our_err.is_empty() && their_err.is_empty(),
+        "script 自身 stderr 非空\n{ctx}\nours=[{}] theirs=[{}]",
+        String::from_utf8_lossy(&our_err),
+        String::from_utf8_lossy(&their_err)
+    );
+}
+
 #[test]
 fn pcre_utf8_locale_cases() {
     // M4-T1：UTF 模式随生效 locale codeset（GNU 实测：en_US.utf8/C.utf8 →
@@ -2535,4 +2662,437 @@ fn locale_unicode_cases() {
     diff_case_locale("U92", "en_US.utf8", &[s("-E"), b"[.ch.]"], b"ch\n"); // 排序元素
     diff_case_locale("U93", "en_US.utf8", &[s("-E"), b"[a-\xc3\xa9]"], b"a\n"); // 区间端点命中
     diff_case_locale("U94", "en_US.utf8", &[s("-E"), b"[a-\xc3\xa9]"], b"z\n"); // 区间怪癖两侧一致 rc1
+}
+
+// ---------------------------------------------------------------------------
+// M2-T12：--color 效果（GNU grep 3.11 实测；probeC1–C3 约 70 点锁定，机制
+// 基线见 docs/COMPATIBILITY.md「color 输出实测语义基线」）。
+// 管道侧：--color=always 体/头/上下文、GREP_COLORS 语法与 legacy 警告、
+// WHEN 别名、-o/-z/-c/-l/-T 宽度、D15/NUL 交互、-f 时序（die 先于 help）。
+// pty 侧：auto 模式矩阵（diff_case_pty）。非法值帮助文本差异（D10）不入
+// 字节差分——args 单测断言结构（帮助 + rc0）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn color_always_cases() {
+    // —— 基本体（C1/C2/C3：默认 ms=01;31、sl="" 无行色）——
+    diff_case("CO01", &[b"--color=always", b"a"], b"a\n", &[]);
+    diff_case("CO02", &[b"--color=always", b"b"], b"abc\n", &[]);
+    diff_case("CO03", &[b"--color=always", b"a"], b"aba\n", &[]);
+    // —— 头组件（C4/C6/C49 形态；-H 强制前缀——单输入也发名）——
+    diff_case("CO04", &[b"--color=always", b"-n", b"a"], b"a\n", &[]);
+    diff_case("CO05", &[b"--color=always", b"-b", b"b"], b"abc\n", &[]);
+    diff_case("CO06", &[b"--color=always", b"-H", b"a"], b"a\n", &[]);
+    // —— 上下文与组分隔（C7/C70：se 色 '--'；间隙夹具）——
+    diff_case(
+        "CO07",
+        &[b"--color=always", b"-C1", b"a"],
+        b"a\nx\nb\n",
+        &[],
+    );
+    diff_case(
+        "CO08",
+        &[b"--color=always", b"-C1", b"a"],
+        b"a\nx\nz\nz2\na\n",
+        &[],
+    );
+    diff_case(
+        "CO09",
+        &[b"--color=always", b"--group-separator=@@@", b"-C1", b"a"],
+        b"a\nx\nz\nz2\na\n",
+        &[],
+    );
+    // —— WHEN 别名（C31–C38；管道 → auto 系恒不着色）——
+    diff_case("CO37", &[b"--color=ALWAYS", b"a"], b"a\n", &[]);
+    diff_case("CO38", &[b"--color=yes", b"a"], b"a\n", &[]);
+    diff_case("CO39", &[b"--color=force", b"a"], b"a\n", &[]);
+    diff_case("CO40", &[b"--color=no", b"a"], b"a\n", &[]);
+    diff_case("CO41", &[b"--color=none", b"a"], b"a\n", &[]);
+    diff_case("CO42", &[b"--color=tty", b"a"], b"a\n", &[]);
+    diff_case("CO43", &[b"--color=if-tty", b"a"], b"a\n", &[]);
+    diff_case("CO44", &[b"--color", b"a"], b"a\n", &[]);
+    // —— -o / -z / -m / 多模式 / -x / -w ——
+    diff_case("CO45", &[b"--color=always", b"-o", b"b"], b"abc\n", &[]);
+    diff_case(
+        "CO46",
+        &[b"--color=always", b"-o", b"-n", b"b"],
+        b"abc\n",
+        &[],
+    );
+    diff_case("CO47", &[b"--color=always", b"-o", b"a"], b"aba\n", &[]);
+    diff_case(
+        "CO48",
+        &[b"--color=always", b"-z", b"-n", b"a"],
+        b"a\0b\n",
+        &[],
+    );
+    diff_case("CO49", &[b"--color=always", b"-m1", b"a"], b"a\nb\n", &[]);
+    diff_case(
+        "CO50",
+        &[b"--color=always", b"-e", b"a", b"-e", b"b"],
+        b"ab\n",
+        &[],
+    );
+    diff_case(
+        "CO51",
+        &[b"--color=always", b"-x", b"axa"],
+        b"axa\n",
+        &[("f1", b"axa\n")],
+    );
+    diff_case(
+        "CO52",
+        &[b"--color=always", b"-w", b"axa"],
+        b"axa\n",
+        &[("f1", b"axa\n")],
+    );
+    // —— D15/NUL 交互（C83–C85/C90/C110–C113/C119）——
+    diff_case(
+        "CO53",
+        &[b"--color=always", b"-a", b"-E", b"x"],
+        b"x\xff\n",
+        &[],
+    );
+    diff_case("CO54", &[b"--color=always", b"-E", b"x"], b"x\xff\n", &[]);
+    diff_case(
+        "CO55",
+        &[b"--color=always", b"-o", b"-E", b"x"],
+        b"x\xff\n",
+        &[],
+    );
+    diff_case(
+        "CO56",
+        &[b"--color=always", b"-e", b"x"],
+        b"",
+        &[("nul1", b"a\0x\n")],
+    );
+    diff_case(
+        "CO57",
+        &[b"--color=always", b"-a", b"-e", b"x"],
+        b"",
+        &[("nul1", b"a\0x\n")],
+    );
+    diff_case(
+        "CO58",
+        &[b"--color=always", b"-o", b"-e", b"x"],
+        b"",
+        &[("nul1", b"a\0x\n")],
+    );
+    diff_case(
+        "CO59",
+        &[b"--color=always", b"-z", b"-n", b"-e", b"b"],
+        b"",
+        &[("nul2", b"a\0b\0")],
+    );
+    diff_case(
+        "CO60",
+        &[b"--color=always", b"-C1", b"-e", b"good"],
+        b"",
+        &[("bad1", b"good\nx\xff\nmore\n")],
+    );
+    diff_case(
+        "CO61",
+        &[
+            b"--color=always",
+            b"--binary-files=text",
+            b"-o",
+            b"-e",
+            b"x",
+        ],
+        b"",
+        &[("nul1", b"a\0x\n")],
+    );
+    // —— -c/-l/-q/-Z 形态（C50–C57）——
+    diff_case(
+        "CO62",
+        &[b"--color=always", b"-c", b"a"],
+        b"",
+        &[("f1", b"a\n"), ("f2", b"b\n")],
+    );
+    diff_case(
+        "CO63",
+        &[b"--color=always", b"-l", b"a"],
+        b"",
+        &[("f1", b"a\n"), ("f2", b"b\n")],
+    );
+    diff_case(
+        "CO64",
+        &[b"--color=always", b"-q", b"a"],
+        b"",
+        &[("f1", b"a\n")],
+    );
+    diff_case(
+        "CO65",
+        &[b"--color=always", b"-Z", b"-H", b"a"],
+        b"",
+        &[("f1", b"a\n")],
+    );
+    diff_case(
+        "CO66",
+        &[b"--color=always", b"-Z", b"-c", b"a"],
+        b"",
+        &[("f1", b"a\n")],
+    );
+    diff_case(
+        "CO67",
+        &[b"--color=always", b"-H", b"-o", b"a"],
+        b"axa\n",
+        &[],
+    );
+    // —— 无尾换行 tail 边界（GNU 读取层补 eol；C-probe 实测）——
+    diff_case_env(
+        "CO68",
+        &[b"--color=always", b"-e", b"abc"],
+        b"abc",
+        &[],
+        &[("GREP_COLORS", "sl=01;32")],
+    );
+    // —— CRLF tail 排除 \r（GNU eol_size 语义）——
+    diff_case_env(
+        "CO69",
+        &[b"--color=always", b"-e", b"ab"],
+        b"ab\r\n",
+        &[],
+        &[("GREP_COLORS", "sl=01;32")],
+    );
+    // —— -T 宽度（C46/C81/C82/C115：管道 → 19 位；常规文件 → 位数）——
+    diff_case("CO70", &[b"--color=always", b"-Tn", b"b"], b"abc\n", &[]);
+    diff_case("CO71", &[b"--color=always", b"-Tb", b"b"], b"abc\n", &[]);
+    diff_case("CO72", &[b"--color=always", b"-Tn", b""], b"\nx\n", &[]); // 空行匹配：GNU len!=0 → 无 tab
+    diff_case(
+        "CO73",
+        &[b"--color=always", b"-nT", b"a"],
+        b"",
+        &[("big", b"abc\nzzz")], // st_size=7 → width=digits(8)=1
+    );
+}
+
+#[test]
+fn color_env_cases() {
+    // —— GREP_COLORS 语法矩阵（C10–C27/C91/C92/C116/C117）——
+    let sl = ("GREP_COLORS", "sl=01;32");
+    diff_case_env(
+        "CO10",
+        &[b"--color=always", b"-C1", b"a"],
+        b"a\nx\n",
+        &[],
+        &[sl],
+    );
+    diff_case_env(
+        "CO11",
+        &[b"--color=always", b"-v", b"-C1", b"-e", b"a"],
+        b"y\na\nz\n",
+        &[],
+        &[("GREP_COLORS", "sl=32:cx=34:mc=33")],
+    );
+    diff_case_env(
+        "CO12",
+        &[b"--color=always", b"-v", b"-C1", b"-e", b"a"],
+        b"y\na\nz\n",
+        &[],
+        &[("GREP_COLORS", "sl=32")],
+    );
+    diff_case_env(
+        "CO13",
+        &[b"--color=always", b"-v", b"a"],
+        b"a\ny\n",
+        &[],
+        &[("GREP_COLORS", "rv:sl=01;32:cx=01;34")],
+    );
+    diff_case_env(
+        "CO14",
+        &[b"--color=always", b"-v", b"a"],
+        b"a\ny\n",
+        &[],
+        &[("GREP_COLORS", "sl=01;32:cx=01;34")],
+    );
+    diff_case_env("CO15", &[b"--color=always", b""], b"abc\n", &[], &[sl]);
+    diff_case_env(
+        "CO16",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ne:ms=31")],
+    );
+    diff_case_env(
+        "CO17",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ms=")],
+    );
+    diff_case_env(
+        "CO18",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "xx=31:ms=32")],
+    );
+    diff_case_env(
+        "CO19",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ms=31:x")],
+    );
+    diff_case_env(
+        "CO20",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "=31")],
+    );
+    diff_case_env(
+        "CO21",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ms=31=2")],
+    );
+    diff_case_env(
+        "CO22",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ms=3a")],
+    );
+    diff_case_env(
+        "CO23",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "")],
+    );
+    diff_case_env(
+        "CO24",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ms=;")],
+    );
+    diff_case_env(
+        "CO25",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", ":ms=31")],
+    );
+    diff_case_env(
+        "CO26",
+        &[b"--color=always", b"-C1", b"a"],
+        b"a\nx\n",
+        &[],
+        &[("GREP_COLORS", "mt=32:ms=33")],
+    );
+    diff_case_env(
+        "CO27",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLORS", "ne")],
+    );
+    // —— legacy GREP_COLOR 与弃用警告（C27–C30/C76–C80）——
+    diff_case_env(
+        "CO28",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "01;32")],
+    );
+    diff_case_env(
+        "CO29",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "x")],
+    );
+    diff_case_env(
+        "CO30",
+        &[b"--color=always", b"-n", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "01;32"), ("GREP_COLORS", "fn=33")],
+    );
+    diff_case_env(
+        "CO31",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "01;32"), ("GREP_COLORS", "mt=33")],
+    );
+    diff_case_env(
+        "CO32",
+        &[b"--color=always", b"-s", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "01;32")],
+    );
+    diff_case_env(
+        "CO33",
+        &[b"--color=never", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "01;32")],
+    );
+    diff_case_env(
+        "CO34",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", ";")],
+    );
+    diff_case_env(
+        "CO35",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "01;31;")],
+    );
+    diff_case_env(
+        "CO36",
+        &[b"--color=always", b"a"],
+        b"a\n",
+        &[],
+        &[("GREP_COLOR", "12")],
+    );
+    // —— 警告与 -f die 的时序/抑制（GNU：die 先于 help；警告 -s 不抑制）——
+    diff_case("CO74", &[b"-f", b"zzz-nofile-xyz", b"--help"], b"", &[]); // 两侧 rc2 + die 消息（先于 help）
+    diff_case("CO75", &[b"-sf", b"zzz-nofile-xyz2", b"x"], b"", &[]); // -s 不抑制 die
+}
+
+#[test]
+fn color_pty_auto_cases() {
+    let f: [(&str, &[u8]); 1] = [("f1", b"a\nx\n")];
+    // C93：TERM=xterm + tty + auto → 着色
+    diff_case_pty("PTY01", &["TERM=xterm"], "{PROG} --color=auto a f1", &f);
+    // C94：TERM=dumb → 不着色
+    diff_case_pty("PTY02", &["TERM=dumb"], "{PROG} --color=auto a f1", &f);
+    // C95：TERM 未设 → 不着色（should_colorize 需 TERM 非 NULL）
+    diff_case_pty("PTY03", &["-u", "TERM"], "{PROG} --color=auto a f1", &f);
+    // C96：TERM 空串 → 着色（≠ "dumb"）
+    diff_case_pty("PTY04", &["TERM="], "{PROG} --color=auto a f1", &f);
+    // C97：--color 无值（=auto）+ tty → 着色
+    diff_case_pty("PTY05", &["TERM=xterm"], "{PROG} --color a f1", &f);
+    // C98：never → 不着色
+    diff_case_pty("PTY06", &["TERM=xterm"], "{PROG} --color=never a f1", &f);
+    // C99：pty 内管道（grep stdout 非 tty）→ 不着色
+    diff_case_pty(
+        "PTY07",
+        &["TERM=xterm"],
+        "{PROG} --color=auto a f1 | cat",
+        &f,
+    );
+    // C100：TERM=dutch（仅 dumb 特殊）→ 着色
+    diff_case_pty("PTY08", &["TERM=dutch"], "{PROG} --color=auto a f1", &f);
+    // C101：always + dumb + tty → 着色（always 忽略 tty/TERM）
+    diff_case_pty("PTY09", &["TERM=dumb"], "{PROG} --color=always a f1", &f);
+    // C102：-q + tty → 无输出（possibly_tty=false；out_quiet）
+    diff_case_pty("PTY10", &["TERM=xterm"], "{PROG} --color=auto -q a f1", &f);
+    // -q 早退与 possibly_tty：exit_on_match → auto 恒关（无输出可观测，
+    // 仅 rc）；always 形态下 -q 仍静默
+    diff_case_pty(
+        "PTY11",
+        &["TERM=xterm"],
+        "{PROG} --color=always -q a f1",
+        &f,
+    );
 }

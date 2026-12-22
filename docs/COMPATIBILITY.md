@@ -28,7 +28,7 @@
 | D7 | Linux | ERE 前导 `*`：GNU 每星警告 `warning: * at start of expression` 后忽略该星；glibc 报 REG_EBADC | **已处置**（M4-T3 扩展）：`engine::normalize_ere` 全量接管（取代 `normalize_ere_leading_stars`）——前导操作符链逐星警告 + 剥离；**锚后段族**（`x$*y`、`^*x` 等，ERE 锚恒锚 + stage-1 段首剥离）：链含 `*`/`?` → ε 移除锚字节、全 `+` → 保留锚、`{n≥1}` → 剥括号保留锚、`{0}` 族 → 移除锚、溢出 → 小写 `regular expression too big`（无警告）；`-s`/`-q` 不抑制警告已实测（B26/B27）；差分 B 组验证 | 已处置（M4-T3；病理边缘 D16） |
 | D8 | Linux | 长选项缩写：GNU getopt_long 接受无歧义前缀（如 `--line`）；本方仅精确名 | **已处置**：`args::LONG_OPTS` 50 项表（src/grep.c 声明序）+ glibc getopt_long 规则全集——精确优先/前缀按表序收集/等价类（同 val+has_arg：color≡colour、fixed-regexp≡fixed-strings、quiet≡silent）归首项/歧义消息含完整 token（带 `=值`）与候选列表（排除与首匹配等价项）/`requires an argument` 与 `doesn't allow an argument` 用解析后全名/required_argument 消费下一 argv（dash-like 亦消费）/optional_argument 仅 `=` 形式；`-u`/`--unix-byte-offsets` 遗留警告（每次出现一条，`-s`/`-q` 不抑制）；`--binary`/`--fixed-regexp` 别名接线；差分 A 组（A01–A35）验证 | 已处置（M4-T3） |
 | D9 | Linux | 正则错误文案：GNU 用自有引擎文案（如 BRE `[` → `Invalid regular expression`、ERE `(` → `Unmatched ( or \(`）；本方用 glibc regerror 文案（`Unmatched [ or [^` 等），多数不同 | **已处置**（M4-T5）：(1) glibc regerror 与 GNU bundled 文案表逐码 0–16 **字节一致**（C 探针 gliberr.c 全表实测 + lib/regcomp.c:128-170 核对）→ 无需映射表；包装前缀（`invalid regular expression: … (POSIX error N)`）移除，改裸 `{prog}: {msg}`（登记的大小写差异实例随之消除：stage-1 ESIZE 大写 = glibc rc15 同文；stage-2 小写早已一致 B13/B77）。(2) 全部错误按模式序发射后 exit(2)（`compile_collected` 收集（模式索引, 错误）对；有错误则 stage-2 警告/too-big 全部不发——实测；`-s`/`-q` 不抑制——实测）。(3) `-f` 来源前缀 `{文件}:{行号}: `（行号 = 文件内 1 基含空行；`-f -` → `-`；pattern_file_name/update_patterns 源码核对 + probe13 实测：去重保留首现**及其 origin**——内联首现时文件侧重复行被去重、后续行保留原行号）。(4) BRE 归一化 `engine::normalize_bre` 消除 GNU 清除 RE_CONTEXT_INVALID_DUP 而 glibc 保留的 BADRPT rc13 分叉：**F1** 段首 `\{` → 字面量 `{`（GNU fallthrough 字面、无警告）、**F2** 连续重复 T2∈{`*`,`\{…\}`} 对 [atom..T1] 外插 `\(`…`\)` 包裹（BRE 组须转义形式）、**F3** 深度 0 `\)` 文案修正（glibc EPAREN → GNU ERPAREN "Unmatched ) or \)"，消息判据 + 类/转义跳过深度扫描）。(5) `-P` 错误无前缀（pcre2 原文，实测）。**边界登记**：`-f` 文件 NUL 模式仍报错（D6 另行处置）；前缀文件名非 UTF-8 走 lossy（同 D13 边界类）；GNU 大区间展开缓慢（D16(3)）。差分 RX 组（RX01–RX61）+ engine/posix 单测验证 | 已处置（M4-T5） |
-| D10 | Linux | 帮助/版本文本：按提示词要求本项目标明自身身份、不冒充 GNU 全文；`--color=bogus` 怪癖（打印帮助+rc0）已结构复现但文本不同 | 登记为有意差异；M5-T2 文档阶段复核结构一致性 | M5-T2 |
+| D10 | Linux | 帮助/版本文本：按提示词要求本项目标明自身身份、不冒充 GNU 全文；`--color=bogus` 怪癖（打印帮助+rc0）结构复现但文本不同（M2-T12 后：值集/别名全规则接线，帮助路径复用 --help） | 登记为有意差异；帮助文本已按实现现状更新（color/-P/遍历/二进制检测移出「未实现」清单）；M5-T2 文档阶段复核结构一致性 | M5-T2 |
 | D11 | Linux | 写错误/管道关闭：GNU 默认 SIGPIPE 处置（实测 `grep \| head` → 141）；Rust 运行时忽略 SIGPIPE | **已处置**：main.rs 恢复 SIGPIPE 默认处置（shell 两侧实测 PIPESTATUS=141）；stdout 写失败 → 一次性 `{prog}: write error: {strerror}` + rc2（`-s` 不抑制、`-q` 无输出仍 rc0，均实测）；stderr 写失败被忽略（rc 不变，实测）；差分 closed_pipe_sigpipe_matches / write_error_devfull_matches / stderr_write_error_does_not_change_rc | 已处置（M2-T11） |
 | D12 | Linux | 二进制检测未实现：GNU 默认对含 NUL 输入报 `(standard input): binary file matches`（stderr）且行为受 `--binary-files` 控制；本方当前把 NUL 按普通字节处理 | **已处置**：实测模型落地（R1 窗口 98304 + R2 行级粘滞 + 段级计数 + `-I` 分模式覆盖 + 消息流），详见「二进制检测实测语义基线」；边界登记：`-w/-x` 段级、管道窗口时序（GNU 同）、GNU 版本差异 | 已处置（M3-T3） |
 | D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方曾 lossy 转换 | **已处置**：file_diag/bin_diag 改原始字节 write_all（名字/标签全链路字节精确；数据/前缀路径早已字节精确）；差分 non_utf8_diagnostic_names（N01–N08）验证。**同批发现修复**：长选项空格形式值参数被误作位置参数（parse_long 索引推进；N04 暴露）。边界登记：非 UTF-8 argv[0] 前缀仍 lossy（极罕见，未修） | 已处置（M3-T5） |
@@ -43,7 +43,7 @@
 | 行为组 | 条目 | 预期（Linux 基线） | 测试 ID | Linux 状态 | macOS 状态 |
 | --- | --- | --- | --- | --- | --- |
 | 参数 | 位置模式、`-e`、多模式或关系；字节相同模式去重（首现保留——影响警告计数与 `-P` 单模式计数） | GNU 一致 | T04,T05,M10,B02,B03 | L-DONE | VERIFY |
-| 参数 | `-f FILE`/`-f -`、空文件=零模式、只含换行=一空模式、无尾换行末段也是模式 | GNU 一致 | M10,I13,runner 单测 | L-DONE | VERIFY |
+| 参数 | `-f FILE`/`-f -`、空文件=零模式、只含换行=一空模式、无尾换行末段也是模式；**GNU 解析循环内即读**——缺失/目录/读错 → die `{prog}: {文件}: {strerror}` rc2（-s 不抑制、先于 help——实测 `--help -f nofile` → rc2；本方 args 层预读同型） | GNU 一致 | M10,I13,CO74,CO75,runner/args 单测 | L-DONE | VERIFY |
 | 参数 | `--` 终结、短选项连写（`-Fin`、`-nA2`、`-ePAT`、`-m1`）、`-NUM` 简写（atoi 式+簇尾） | GNU 一致 | T06,C13,C14 | L-DONE | VERIFY |
 | 参数 | 排列（选项可插在位置参数间）、POSIXLY_CORRECT 存在即停 | GNU 一致 | args 单测 | L-DONE | VERIFY |
 | 参数 | 冲突匹配器 {-E,-F,-G,-P} 两两 → `conflicting matchers specified` rc2 | GNU 一致 | E06 | L-DONE | VERIFY |
@@ -51,7 +51,7 @@
 | 参数 | `-m` 数值（负/溢出→无限；杂符→`invalid max count`；0→短路 rc1 无 I/O） | GNU 一致（含怪癖） | E07,E08,E12,I12 | L-DONE | VERIFY |
 | 参数 | `-A/-B/-C` 数值（负/杂符/空→`{原参}: invalid context length argument`；-A/-B 优先于 -C 与顺序无关） | GNU 一致 | C15,E13 | L-DONE | VERIFY |
 | 参数 | `-d/--directories` GNU argmatch 语义（精确优先/唯一前缀采用/多前缀 ambiguous/零个 invalid/大小写敏感/空值 ambiguous；rc1+Usage；消息引用随 locale：C → `'`、UTF-8 → `‘ ’`，右 quote `\'` 转义、控制字节三位八进制、`\t` 等命定转义）、`-D` 非法值 rc2（仅精确匹配） | GNU 一致（argmatch.c/quotearg.c 源码核对 + 实测） | E10,DA01–DA15,args 单测 | L-DONE | VERIFY |
-| 参数 | `--color=bogus` → 帮助+rc0（结构复现，文本 D10） | GNU 怪癖 | args 单测 | L-DONE(结构) | VERIFY |
+| 参数 | `--color[=WHEN]` 值集（大小写不敏感）：always/yes/force、never/no/none、auto/tty/if-tty、无值=auto；非法值 → 帮助+rc0（怪癖；文本 D10 有意差异）；`--colour` 等价 | GNU 一致（probeC1 C31–C39） | CO37–CO44,PTY 组,args 单测 | L-DONE | VERIFY |
 | 参数 | 缺参/未知选项文案（短：`invalid option -- 'X'`；长：`unrecognized option`；+Usage 行用 basename）；长选项缩写全规则（精确优先/前缀按表序/等价类归首/歧义消息含完整 token（带 `=值`）+候选列表排除等价项/`requires an argument`·`doesn't allow an argument` 用解析后全名/required 消费下一 argv（dash-like 亦消费）/optional 仅 `=`）；`-u`/`--unix-byte-offsets` 遗留警告（每次出现一条，`-s`/`-q` 不抑制） | GNU 一致（glibc getopt_long 规则 C 程序实测 + src/grep.c 表核对） | E01,E02,E04,E05,A01–A35,args 单测 | L-DONE | VERIFY |
 | 匹配 | 默认 BRE、`-G`、反向引用 `\1- \9`、区间；GNU 分叉归一化（段首 `\{` 字面量化、连续重复 `\(`…`\)` 包裹、深度 0 `)` 文案修正——D9 已处置） | GNU 一致（RE_SYNTAX_GREP 源码核对 + probe11–13；边界 D6/D9 登记） | T09,M13,RX15–RX34,engine 单测 | L-DONE | VERIFY（Apple 反向引用支持待测） |
 | 诊断 | stage-1 正则错误发射：裸 `{prog}: {msg}`（glibc 与 GNU 文案逐码一致）；全部错误按模式序发射后 exit(2)（stage-2 警告/too-big 全不发）；`-f` 来源 `{文件}:{行号}: ` 前缀（去重保留首现 origin；`-f -` → `-`）；`-s`/`-q` 不抑制；`-P` 无前缀 | GNU 一致（probe10–13 + grep.c/dfasearch.c/regcomp.c 核对） | RX01–RX61,差分 | L-DONE | VERIFY |
@@ -64,7 +64,7 @@
 | 输入 | `-z` NUL 分隔；输出终止符=记录分隔符（未尾记录也补）；`-z -n` 行号=记录号 | GNU 一致 | T14,I10,I11 | L-DONE | VERIFY |
 | 输入 | 非法 UTF-8/非 UTF-8 路径：参数与数据按字节（OsStr 全链路）；诊断名原始字节（D13 已处置；argv[0] 前缀 lossy 登记） | GNU 一致 | I14,差分 N 组 | L-DONE | VERIFY |
 | 输出 | `-n` 行号、`-b` 偏移（0 基、每输入重置、`-o` 时=记录起始+区间起点）、前缀顺序 name:line:offset | GNU 一致 | T12,P01,P15,P16 | L-DONE | VERIFY |
-| 输出 | 分隔符按行类型：匹配行 `:`、上下文行 `-`；`-Z` 仅替换文件名分隔符为 NUL；`-T` 前缀后加 `\t` | GNU 一致 | P08–P10,C20,format 单测 | L-DONE | VERIFY |
+| 输出 | 分隔符按行类型：匹配行 `:`、上下文行 `-`；`-Z` 仅替换文件名分隔符为 NUL；`-T` 前缀后加 `\t`（**GNU `len != 0` 条件——空内容行不发 tab**）；`-T` 对齐宽度 = 位数(st_size + (-n?1:0))（常规文件）或 19（非常规——INTMAX_MAX 位数；实测管道 18 空格；填充在色序列内） | GNU 一致 | P08–P10,C20,CO70–CO73,format 单测 | L-DONE | VERIFY |
 | 输出 | `-o`：非重叠、零宽不打印但算命中、`-x -o` 发覆盖区间、多模式同起始最长 | GNU 一致 | T10,T11,M02,M09,M14,W03 | L-DONE | VERIFY |
 | 输出 | `-c` 计数（含零计数、`-v`、多文件前缀、`-Z`）；`-l`/`-L`（首中即停/零中发名）；优先级 q>l/L>c>行 | GNU 一致 | T07,P05–P09,I16 | L-DONE | VERIFY（`-lc` 平台差异 macOS 待测） |
 | 输出 | `-q`：首中即退 0（先前错误仍发）；无中时错误仍 2 | GNU 一致 | T08,T18,I06,I07 | L-DONE | VERIFY |
@@ -74,7 +74,8 @@
 | 上下文 | `-v` 围绕未选中行；`-o` 抑制上下文行发但分隔仍发；`-m` 计数单位=记录、达限后窗口发完即停、窗口内选中行作上下文（'-' 分隔）、窗口不延长 | GNU 一致 | C05–C12,context 单测 | L-DONE | VERIFY |
 | 退出码 | 选中 0/未中 1/错误 2；错误优先于命中；`-q` 命中即 0 | GNU 一致 | T02,T08,T17,I06–I08 | L-DONE | VERIFY |
 | 遍历 | `-r -R -d -D --include --exclude --exclude-from --exclude-dir`、链接/环/断链/权限 | **已对齐**：流式展开 + `-d/-r/-R` 后者优先 + basename 过滤 + 环检测（详见「目录遍历实测语义基线」；D14 同批处置） | 差分 traversal_* 组 + traverse 单测 | L-DONE | VERIFY |
-| 二进制 | `-a -I -U --binary-files=`、检测启发式、消息流 | **已对齐**（D12 已处置）：窗口 98304 + 行级粘滞 + 段级计数 + `-I` 分模式覆盖；`-U` 遗留无效果保持 | 差分 B/W/R/S 组 + cli | L-DONE | VERIFY |
+| 二进制 | `-a -I -U --binary-files=`、检测启发式、消息流 | **已对齐**（D12 已处置）：窗口 98304 + 行级粘滞 + 段级计数 + `-I` 分模式覆盖；`-U` 遗留无效果保持；**dev_null_output**（stdout=/dev/null → GNU out_quiet：stderr 消息抑制；rc/正常输出不变——实测）本方消息门控同型 | 差分 B/W/R/S 组 + cli + CO56 | L-DONE | VERIFY |
+| color | `--color` 效果全组：SGR 序列（start `\x1b[<色>m\x1b[K`/end `\x1b[m\x1b[K`；`ne` 去 `\x1b[K`）、GREP_COLORS 语法（中止/未知名/空名/mt/ms/mc/rv/ne）、legacy GREP_COLOR + 弃用警告（-s 不抑制）、auto 判定（possibly_tty+TERM+isatty）、体着色（middle/tail/mid 等价/rv 互换/失衡 quirk）、头/组分隔/-c/-l 着色、D15/NUL/-z 交互 | **已对齐**（M2-T12，详见「color 输出实测语义基线」） | 差分 CO01–CO75 + PTY01–PTY11 + color/format 单测 | L-DONE | VERIFY |
 | `-z`/`-Z`/`-U` 平台差异 | GNU `-Z`=--null；Apple `-Z`=gzip 输入；GNU `-U`=遗留 | 平台分别断言 | — | Linux 侧 DONE（`-Z`/`-U` 实测） | VERIFY（Apple `-Z` 语义待测） |
 | `-P` PCRE | 参照支持（PCRE2 10.46） | **已对齐**（D2 已处置：dlopen 策略）：左端优先、单模式计数检查、`-x` 锚定覆盖、UTF 模式随 locale、错误文案=pcre2 原文；非法主语 rc1 静默两侧一致（D15 已处置）；CASELESS+UTF 无 UCP 仍折叠 é~É（U08 复测纠正旧注） | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE | VERIFY（Apple 是否支持待测） |
 | locale | LC_ALL=C 字节语义；UTF-8 locale 全组（折叠、`-w` 词构成、D15 编码错误抑制/消息、上下文粘滞） | **已对齐**（M4-T2，详见「locale 与 Unicode 实测语义基线」） | 差分 U01–U94 + context/fixed/uni/engine 单测 | L-DONE | VERIFY |
@@ -527,3 +528,71 @@ M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记�
    `-m`×编码组合病态路径（limit_reached 分支未建模粘滞）；GNU 内部
    快速路径谓词不可观测（行为级锁定）；非 UTF 多字节 locale（如
    Shift-JIS）不可本机探测；macOS（Apple grep）locale 行为全部 VERIFY。
+
+## color 输出实测语义基线（GNU grep 3.11，2026-12-23 探测批次 probeC1–C3 约 70 点 + 源码核对 src/grep.c color 区块、lib/colorize-posix.c）
+
+1. **WHEN 值集**（大小写不敏感，c_strcasecmp）：`always/yes/force` → 恒着色；
+   `never/no/none` → 恒不；`auto/tty/if-tty`（及无值）→ auto；非法 →
+   `show_help` → 帮助 + rc0（解析错误仍优先——`--color=bogus --bogus` →
+   rc2）。auto 判定 = `possibly_tty && should_colorize() &&
+   isatty(STDOUT)`：possibly_tty = 非 `-q` 且 fstat(1) 字符设备且非
+   /dev/null 同 inode；should_colorize = TERM 已设且 ≠ "dumb"（**空 TERM
+   → true**——C96 实测；未设 → false——C95）。pty 内管道（stdout 非
+   tty）→ 关（C99）；`TERM=dutch` → 开（仅 dumb 特殊——C100）。
+2. **SGR 序列**：start = `\x1b[<色>m\x1b[K`、end = `\x1b[m\x1b[K`
+   （`\x1b[K` = erase-to-EOL；`ne` 能力去之——C17/C92）。**空色串不发
+   序列**（C18）；序列可**失衡**（tail 空时 line_color start 无配对 end
+   ——C13/C73 quirk 照实复现）。默认：ms=mc=`01;31`、fn=`35`、ln=`32`、
+   bn=`32`、se=`36`、sl/cx=空。
+3. **GREP_COLORS 语法**（GNU parse_grep_colors 镜像）：`名[=值][:名[=值]…]`；
+   值仅 `;`/数字（**非法字符 → 整体中止**——当前段不应用、后续忽略，
+   C22/C23）；`=` 在名首或段内第二个 → 整体中止（C20/C21/C22）；名内
+   字符不校验（未知名跳过——C19）；空名段忽略（C117）；空值合法
+   （`ms=` → 无色——C18；`ms=;` → `;`——C116）。能力：`mt`（赋值后 fct
+   复制至 mc——顺序敏感 C91）、`ms/mc/fn/ln/bn/se/sl/cx`、`rv`（fct：
+   color_option=-1——着色开且 -v 时 sl/cx 互换；无值也执行 C25）、`ne`。
+4. **legacy GREP_COLOR**（单数）：非空且整串仅 `;`/数字才采纳（置 ms/mc；
+   `;`、`01;31;`、`12` 采纳——C78–C80；`x`、`1x` 不采纳——C28）。弃用
+   警告判据 = GNU 指针相等（`selected == userval || context == userval`）
+   的等价形式：**legacy 采纳且 GREP_COLORS 未置 mt** → stderr
+   `{prog}: warning: GREP_COLOR='<值>' is deprecated; use
+   GREP_COLORS='mt=<值>'`（`-s` 不抑制——C76；`--color=never` 无警告
+   ——C77；GREP_COLORS 置 mt → 无警告——C30）。
+5. **着色位点**（全部 color_option 门控）：
+   - 头（print_line_head）：fn 包名字；se 包分隔符（`-Z` 时 NUL 原始
+     无 se——C56）；ln/bn 包数字（`-T` 宽度填充在序列内）；`-T` tab 仅
+     **内容非空**时发（GNU `len != 0`——空行 `1:\n` 无 tab，实测）；
+     `-o` 每区间发全头（C118b）。
+   - 体（print_line_middle/tail，行模式）：matching = (sep==SELECTED) ^
+     out_invert；line_color = 同式 ^ (rv) ? sl : cx；match_color =
+     SELECTED ? ms : mc。匹配段：line_color start（无 end）+ 前缀原始 +
+     匹配色包裹；段尾 tail（line_color start/内容/end，排除 eol 与前一
+     `\r`——GNU 读取层恒补 eol，故 tail 边界 = len+1-eol_size）。
+     **mid 回绕等价**：GNU 零宽 mid 记忆/回绕在最左最长枚举下与本方
+     顺序扫描逐字节一致（无缝隙证明：零宽仅在最长即零宽处出现 → 前一段
+     终点 = mid；tail 起点同）。零宽计入选择但 -o/着色体不发。
+   - `-v` 上下文行（REJECTED + invert → matching=true）：mc 着色 + cx
+     前缀（C73/C74）；`-v` 选中行：matching=false → 仅 sl/cx tail
+     （C25/C26：rv 互换 sl/cx）。
+   - `-o`：每区间 head + 匹配色（invert → mc——病态组合无输出，登记）
+     + 区间 + eolbyte（C40/C41/C86）。
+   - 组分隔：se 包分隔文本 + 换行原始（C70）；`-c`：fn 名 + se ':' +
+     计数原始（C50）；`-l/-L`：fn 名 + 终止符原始（C51）。
+   - D15/NUL 交互：坏行抑制先于任何色序列（head 检查——C84/C113）；
+     `-o` 逐区间检查（有效区间照发色——C85）；NUL 默认二进制 → 消息
+     抑制照旧（C90/C111）；`-a`/text → 不检查原样（C83/C110/C119）。
+6. **`-T` 对齐宽度**（print_offset `%*`，独立于 color）：常规文件 →
+   位数(st_size + (-n?1:0))（C81：251+1 → 3；C115：1006+1 → 4）；
+   **非常规（管道/设备/fifo）→ 位数(INTMAX_MAX) = 19**（实测管道 18
+   空格——C48 形态；本方 fstat 同判据）。
+7. **dev_null_output**（stdout=/dev/null 同 inode）：GNU → out_quiet
+   （正常输出/消息抑制、-l/-L/-c 禁用、done_on_match 早退）；rc 与
+   正常输出实测不变（输出不可见）——本方仅门控 stderr 消息（binary/
+   encoding），其余登记（不可观测差异）。
+8. **登记边界**：`-v -o` 病态组合两侧皆无输出（未锁 rc 细节）；混合
+   empty/非 empty 多模式的 GNU mid 序列以等价算法覆盖（无缝隙证明），
+   exotic locale 大小写对应集未逐一探测；pty 差分依赖 script(1)
+   （缺失软跳过）且 script 不传播子进程 rc（命令内嵌 `echo GREP_RC=$?`
+   比较）；pty 下 GNU 行缓冲 vs 本方 BufWriter——混合流用例禁入 pty 组
+   （交织语义由管道组覆盖）；着色区间行模式逐记录重算（性能登记
+   M5-T4）。macOS（Apple grep --color）全部 VERIFY。

@@ -36,14 +36,16 @@
 
 use crate::args::{BinaryFiles, DirAction, Kind as ArgKind, ListMode, PatternSource, Settings};
 use crate::binary;
+use crate::color::{self, Colors};
 use crate::context::{Action as CtxAction, ContextEngine};
 use crate::engine::{self, Kind, Match, Matcher};
-use crate::format::{self, Prefix};
+use crate::format::{self, Body, Prefix};
 use crate::input::{RecordMeta, RecordReader, Separator};
 use crate::traverse::{Ctx as TraverseCtx, Filters, InputSpec, Traversal};
 use crate::uni;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 
 #[derive(Default)]
 struct Status {
@@ -89,6 +91,38 @@ fn search(
     if s.max_count == Some(0) {
         return 1;
     }
+    // 0.5 颜色解析（GNU grep.c:2916-2940 实测 + 源码核对；WHEN 非法值已在
+    // args 层置 help+rc0）。auto = possibly_tty && should_colorize &&
+    // isatty(stdout)；环境（GREP_COLOR legacy / GREP_COLORS）于启用后应用，
+    // 弃用警告先于模式编译（-s 不抑制；-m0 不发——GNU 时序）。
+    let mut colors: Option<Colors> = None;
+    if let Some(w) = s.color_when.as_deref() {
+        let enabled = match color::parse_when(w) {
+            Some(color::When::Always) => true,
+            Some(color::When::Auto) => color::auto_enabled(s.quiet),
+            _ => false, // Never（或非法——防御，args 层已拦截）
+        };
+        if enabled {
+            let mut c = Colors::default();
+            if let Some(v) = color::apply_color_env(&mut c) {
+                let vs = String::from_utf8_lossy(&v);
+                diag(
+                    out,
+                    err,
+                    prog,
+                    &format!(
+                        "warning: GREP_COLOR='{}' is deprecated; use GREP_COLORS='mt={}'",
+                        vs, vs
+                    ),
+                );
+            }
+            colors = Some(c);
+        }
+    }
+    // GNU dev_null_output（grep.c:2876-2889/2895-2901）：stdout 为
+    // /dev/null → out_quiet——stderr 消息（binary/encoding）抑制；rc 与
+    // 正常输出不变（输出至 /dev/null 不可见——实测）。
+    let dev_null = color::stdout_is_dev_null();
     // 1. 模式解析（-f 文件按 argv 顺序读取；-f - 先消费 stdin）；origin =
     //    （-f 来源文件字节，1 基行号）——GNU stage-1 错误前缀
     //    `{prog}: {文件}:{行号}: {msg}`（pattern_file_name 实测；内联模式
@@ -278,10 +312,18 @@ fn search(
         let name = input_name(&input, s);
         // 打开输入（目录/非常规条目的动作判定已在 traverse 展开层完成；
         // 此处仅常规打开，竞态/权限错误走同一诊断路径）
-        let mut reader: Box<dyn Read> = match input {
-            InputSpec::Stdin => Box::new(&mut stdin),
+        let mut reader: Box<dyn Read>;
+        let in_fd: libc::c_int;
+        match input {
+            InputSpec::Stdin => {
+                reader = Box::new(&mut stdin);
+                in_fd = 0;
+            }
             InputSpec::File(path) => match std::fs::File::open(&path) {
-                Ok(f) => Box::new(f),
+                Ok(f) => {
+                    in_fd = f.as_raw_fd();
+                    reader = Box::new(f);
+                }
                 Err(e) => {
                     if !s.suppress_messages {
                         file_diag(out, err, prog, &name, &os_strerror(&e));
@@ -290,6 +332,14 @@ fn search(
                     continue 'inputs;
                 }
             },
+        }
+        // `-T` 对齐宽度（GNU grep.c:1541-1551）：常规文件 → 位数(st_size +
+        // (-n?1:0))；非常规（管道/设备）→ 位数(INTMAX_MAX) = 19（实测
+        // 管道 18 空格；填充在色序列内——print_offset `%*`）。
+        let offset_width = if s.initial_tab {
+            color::offset_width(color::stat_reg_size(in_fd), s.line_number)
+        } else {
+            0
         };
         // 二进制检测状态（每输入独立，X9 实测）
         let mut window_binary = false; // R1 窗口（预扫描）
@@ -357,6 +407,7 @@ fn search(
             // GNU 实测：内容行终止符 = 输入记录分隔符（未尾记录也追加）；
             // -l/-L/-c 行恒为 \n（format 层单独处理）。
             terminator: if s.null_data { b'\0' } else { b'\n' },
+            offset_width,
         };
         'records: loop {
             macro_rules! emit_try {
@@ -384,6 +435,11 @@ fn search(
                         bin_flag = true;
                     }
                     let (matched, sel, spans) = evaluate(&matcher, &rec, &mut scratch, s);
+                    // 着色高亮区间（M2-T12）：仅行模式（-o 每区间作体发出）。
+                    let mut color_spans_buf: Vec<Match> = Vec::new();
+                    if colors.is_some() && !s.only_matching {
+                        color_spans_buf = color_spans(&matcher, &rec, &mut scratch, s);
+                    }
                     // 抑制判定（实测模型见 COMPATIBILITY「二进制检测」）：
                     // detect 启用且（窗口二进制或标志已置）→ 本行选中不发出。
                     let supp = detect && (window_binary || bin_flag);
@@ -408,11 +464,13 @@ fn search(
                     // 无消息）：窗口/标志后首个「事件行」（matched || sel——
                     // -v 下任何行皆事件行，Z86/Z24 实测）→ 一次性 stderr 消息
                     // + 选中状态（rc0）。-s 不抑制（P39 实测）。
+                    // dev_null（stdout=/dev/null → GNU out_quiet）：消息抑制。
                     if s.binary_files == BinaryFiles::Binary
                         && matches!(mode, Mode::Lines { .. })
                         && supp
                         && (matched || sel)
                         && !bin_msg
+                        && !dev_null
                     {
                         bin_msg = true;
                         st.selected = true;
@@ -441,7 +499,12 @@ fn search(
                                 // 选中发名）仅在无选中时到达，count 恒 0。
                                 st.selected = true;
                                 if !without {
-                                    emit_try!(format::emit_list_name(out, &name, s.null_separator));
+                                    emit_try!(format::emit_list_name(
+                                        out,
+                                        &name,
+                                        s.null_separator,
+                                        colors.as_ref()
+                                    ));
                                 }
                                 break 'records;
                             }
@@ -467,7 +530,8 @@ fn search(
                                                 show_name,
                                                 &name,
                                                 s.null_separator,
-                                                count
+                                                count,
+                                                colors.as_ref()
                                             ));
                                             break 'records;
                                         }
@@ -501,7 +565,8 @@ fn search(
                                         show_name,
                                         &name,
                                         s.null_separator,
-                                        count
+                                        count,
+                                        colors.as_ref()
                                     ));
                                     break 'records;
                                 }
@@ -526,7 +591,8 @@ fn search(
                                             if !supp {
                                                 emit_try!(format::emit_separator(
                                                     out,
-                                                    &s.group_sep
+                                                    &s.group_sep,
+                                                    colors.as_ref()
                                                 ));
                                             }
                                         }
@@ -535,6 +601,12 @@ fn search(
                                             // 上下文行在 -o 下抑制（实测 Y9）
                                             if !supp {
                                                 if s.only_matching {
+                                                    let body = colors.as_ref().map(|c| Body {
+                                                        colors: c,
+                                                        spans: &[],
+                                                        invert: s.invert,
+                                                        only_matching: true,
+                                                    });
                                                     for m in &spans {
                                                         // GNU 实测 T12：-b -o 报
                                                         // 匹配的绝对偏移（记录起始
@@ -546,9 +618,16 @@ fn search(
                                                             meta.offset + m.start as u64,
                                                             true,
                                                             &rec[m.start..m.end],
+                                                            body.as_ref(),
                                                         ));
                                                     }
                                                 } else {
+                                                    let body = colors.as_ref().map(|c| Body {
+                                                        colors: c,
+                                                        spans: &color_spans_buf,
+                                                        invert: s.invert,
+                                                        only_matching: false,
+                                                    });
                                                     emit_try!(format::emit_line(
                                                         out,
                                                         &prefix,
@@ -556,6 +635,7 @@ fn search(
                                                         meta.offset,
                                                         true,
                                                         &rec,
+                                                        body.as_ref(),
                                                     ));
                                                 }
                                                 any_emitted = true;
@@ -574,6 +654,25 @@ fn search(
                                                     if bad {
                                                         enc_flag = true;
                                                     } else {
+                                                        // -v 上下文行 = 匹配行
+                                                        // （GNU REJECTED +
+                                                        // out_invert → matching）
+                                                        // → 重评估着色区间
+                                                        let mut ctx_spans: Vec<Match> = Vec::new();
+                                                        if colors.is_some() && s.invert {
+                                                            ctx_spans = color_spans(
+                                                                &matcher,
+                                                                &rec,
+                                                                &mut scratch,
+                                                                s,
+                                                            );
+                                                        }
+                                                        let body = colors.as_ref().map(|c| Body {
+                                                            colors: c,
+                                                            spans: &ctx_spans,
+                                                            invert: s.invert,
+                                                            only_matching: false,
+                                                        });
                                                         emit_try!(format::emit_line(
                                                             out,
                                                             &prefix,
@@ -581,6 +680,7 @@ fn search(
                                                             meta.offset,
                                                             false,
                                                             &rec,
+                                                            body.as_ref(),
                                                         ));
                                                         any_emitted = true;
                                                         if s.line_buffered {
@@ -593,9 +693,29 @@ fn search(
                                                     // 前导 prline 失败 → 跳过、
                                                     // 调用方推进）
                                                     if uni::line_valid(&p.bytes) {
+                                                        let mut ctx_spans: Vec<Match> = Vec::new();
+                                                        if colors.is_some() && s.invert {
+                                                            ctx_spans = color_spans(
+                                                                &matcher,
+                                                                &p.bytes,
+                                                                &mut scratch,
+                                                                s,
+                                                            );
+                                                        }
+                                                        let body = colors.as_ref().map(|c| Body {
+                                                            colors: c,
+                                                            spans: &ctx_spans,
+                                                            invert: s.invert,
+                                                            only_matching: false,
+                                                        });
                                                         emit_try!(format::emit_line(
-                                                            out, &prefix, p.line, p.offset, false,
+                                                            out,
+                                                            &prefix,
+                                                            p.line,
+                                                            p.offset,
+                                                            false,
                                                             &p.bytes,
+                                                            body.as_ref(),
                                                         ));
                                                         any_emitted = true;
                                                         if s.line_buffered {
@@ -627,6 +747,12 @@ fn search(
                                 // D15 坏行 → 不发出，标志已按 sel&&bad 置）
                                 if !supp && !bad {
                                     if s.only_matching {
+                                        let body = colors.as_ref().map(|c| Body {
+                                            colors: c,
+                                            spans: &[],
+                                            invert: s.invert,
+                                            only_matching: true,
+                                        });
                                         for m in &spans {
                                             emit_try!(format::emit_line(
                                                 out,
@@ -635,9 +761,16 @@ fn search(
                                                 meta.offset + m.start as u64,
                                                 true,
                                                 &rec[m.start..m.end],
+                                                body.as_ref(),
                                             ));
                                         }
                                     } else {
+                                        let body = colors.as_ref().map(|c| Body {
+                                            colors: c,
+                                            spans: &color_spans_buf,
+                                            invert: s.invert,
+                                            only_matching: false,
+                                        });
                                         emit_try!(format::emit_line(
                                             out,
                                             &prefix,
@@ -645,6 +778,7 @@ fn search(
                                             meta.offset,
                                             true,
                                             &rec,
+                                            body.as_ref(),
                                         ));
                                     }
                                     if s.line_buffered {
@@ -698,7 +832,12 @@ fn search(
                     // EOF 尾巴（实测：-L 零选中发名；-c 发计数）
                     match mode {
                         Mode::List { without: true } if count == 0 => {
-                            emit_try!(format::emit_list_name(out, &name, s.null_separator));
+                            emit_try!(format::emit_list_name(
+                                out,
+                                &name,
+                                s.null_separator,
+                                colors.as_ref()
+                            ));
                         }
                         Mode::Count => {
                             emit_try!(format::emit_count(
@@ -706,7 +845,8 @@ fn search(
                                 show_name,
                                 &name,
                                 s.null_separator,
-                                count
+                                count,
+                                colors.as_ref()
                             ));
                         }
                         _ => {}
@@ -734,7 +874,8 @@ fn search(
         // 共用 bin_msg 单发；时序 = 本输入 stdout 全部发出之后（交织探测：
         // 后续好行先出、消息殿后）；-q/-c/-l 无标志（无发出候选）；-I 不
         // 发消息；-a/text 不检查；rc 由选中贡献承载（坏匹配行 sel → rc0）。
-        if enc_flag && !bin_msg && s.binary_files == BinaryFiles::Binary {
+        // dev_null（GNU out_quiet）：消息抑制（rc 不变——实测）。
+        if enc_flag && !bin_msg && s.binary_files == BinaryFiles::Binary && !dev_null {
             // bin_msg 不再置位：EOF 后本输入的该标志无读取点（下输入重置）。
             bin_diag(out, err, prog, &name);
         }
@@ -792,28 +933,23 @@ fn resolve_patterns(
                     .into_iter()
                     .map(|pat| Resolved { pat, origin: None }),
             ),
-            PatternSource::File(path) => {
-                let data: Vec<u8> = if path.as_bytes() == b"-" {
-                    let mut buf = Vec::new();
-                    if stdin.read_to_end(&mut buf).is_err() {
-                        diag(out, err, prog, "read error on pattern source stdin");
-                        return Err(2);
-                    }
-                    buf
-                } else {
-                    match std::fs::read(path) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            if !s.suppress_messages {
-                                file_diag(out, err, prog, path.as_bytes(), &os_strerror(&e));
-                            }
+            PatternSource::File(path, data) => {
+                // GNU 在解析循环内已读文件（失败 → die，args 层）；`-` 为
+                // stdin（runner 读取——既有时序语义）。
+                let dat: Vec<u8> = match data {
+                    Some(d) => d.clone(),
+                    None => {
+                        let mut buf = Vec::new();
+                        if stdin.read_to_end(&mut buf).is_err() {
+                            diag(out, err, prog, "read error on pattern source stdin");
                             return Err(2);
                         }
+                        buf
                     }
                 };
                 let file = path.as_bytes().to_vec();
                 pats.extend(
-                    split_patterns(&data)
+                    split_patterns(&dat)
                         .into_iter()
                         .enumerate()
                         .map(|(idx, pat)| Resolved {
@@ -959,6 +1095,25 @@ fn evaluate(
         Vec::new()
     };
     (matched, sel, spans)
+}
+
+/// 着色高亮区间（M2-T12）：GNU print_line_middle 以编译 flag
+/// `only_matching|color_option` 保留区间并在输出行重执行模式——本方等价
+/// 枚举：`-x` → 覆盖区间（GNU 锚定执行语义）；`-w` → word_all（边界有效、
+/// 零宽除）；其余 → find_all（最左最长不重叠、零宽除——GNU mid 回绕在该
+/// 枚举下等价，见 format.rs 模块注释）。仅 color 开启时调用。
+fn color_spans(matcher: &Matcher, rec: &[u8], scratch: &mut Vec<u8>, s: &Settings) -> Vec<Match> {
+    if s.line_regexp {
+        matcher
+            .find(rec, scratch)
+            .filter(|m| m.start == 0 && m.end == rec.len())
+            .map(|m| vec![m])
+            .unwrap_or_default()
+    } else if s.word_regexp {
+        word_all(matcher, rec, scratch)
+    } else {
+        matcher.find_all(rec, scratch)
+    }
 }
 
 /// `-w` 最左「边界有效」匹配：GNU 实测是带约束搜索而非事后检查

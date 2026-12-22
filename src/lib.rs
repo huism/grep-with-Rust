@@ -16,6 +16,7 @@
 
 pub mod args;
 pub mod binary;
+pub mod color;
 pub mod context;
 pub mod engine;
 pub mod format;
@@ -80,8 +81,19 @@ pub fn run(
             for w in &e.warnings {
                 let _ = writeln!(err, "{prog_str}: {w}");
             }
-            if !e.message.is_empty() {
-                let _ = writeln!(err, "{prog_str}: {}", e.message);
+            match &e.raw {
+                // 原始字节消息（D13 原则：非 UTF-8 路径诊断字节精确）
+                Some(raw) => {
+                    let _ = err.write_all(prog_str.as_bytes());
+                    let _ = err.write_all(b": ");
+                    let _ = err.write_all(raw);
+                    let _ = err.write_all(b"\n");
+                }
+                None => {
+                    if !e.message.is_empty() {
+                        let _ = writeln!(err, "{prog_str}: {}", e.message);
+                    }
+                }
             }
             if e.usage {
                 let _ = writeln!(err, "Usage: {base} [OPTION]... PATTERNS [FILE]...");
@@ -112,18 +124,19 @@ not affiliated with the GNU Project or Apple. Behavior targets: GNU grep\n\
 3.11 on Linux; Apple /usr/bin/grep on macOS (unverified).\n\
 \n\
 Implemented options (subset of GNU grep):\n\
-  Pattern selection: -E -F -G -e PAT -f FILE -i -v -w -x -z\n\
-  Miscellaneous:     -s -V --version --help\n\
+  Pattern selection: -E -F -G -P -e PAT -f FILE -i -v -w -x -z\n\
+  Miscellaneous:     -s -U (legacy no-op) -V --version --help\n\
   Output control:    -m NUM -b -n --line-buffered -H -h --label=LABEL -o\n\
-                     -q -c -l -L -T -Z\n\
+                     -q -c -l -L -T -Z --color[=WHEN]\n\
   Context control:   -B NUM -A NUM -C NUM -NUM --group-separator=SEP\n\
                      --no-group-separator\n\
+  Traversal:         -r -R -d ACTION -D ACTION --include --exclude\n\
+                     --exclude-from --exclude-dir\n\
+  Binary detection:  -a -I --binary-files=TYPE\n\
 \n\
-Not implemented yet (using them reports a clear error or is registered\n\
-as a known difference): -P (PCRE2), recursive traversal (-r -R, -d\n\
-recurse, --include --exclude --exclude-from --exclude-dir), binary file\n\
-detection (--binary-files -a -I behavior), color output (--color effect).\n\
-See docs/COMPATIBILITY.md for the full status matrix.\n\
+Notes: -P requires libpcre2-8 at run time (dynamic loading; a clear error\n\
+is reported when it is missing). --color honors GREP_COLORS and the legacy\n\
+GREP_COLOR. See docs/COMPATIBILITY.md for the full status matrix.\n\
 \n\
 Exit status: 0 if any line is selected, 1 otherwise; 2 if any error occurs\n\
 (and -q did not exit early on a match).\n"

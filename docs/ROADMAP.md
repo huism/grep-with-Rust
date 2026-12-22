@@ -44,7 +44,7 @@ DONE 仅在该任务目标平台证据齐备时授予。
 | M2-T9 | `-l/-L`（早停、零中发名、`-Z`、混合文件） | 中 | M1-T7 | P05/P06/I13 | 差分 | L-DONE |
 | M2-T10 | `-w`（边界搜索语义）DONE；`-i`：正则路径 REG_ICASE 一致，固定串 ASCII 折叠（Unicode 折叠已随 M4-T2 落地） | 中 | M1-T3 | W01–W06/M08 | 差分+单测 | L-DONE |
 | M2-T11 | 输出缓冲、EPIPE/SIGPIPE 对齐（D11）、`--line-buffered` 效果 | 中 | M2-T1 | 关闭读端管道 + /dev/full + stderr 满差分 | 差分（已补 3 例） | L-DONE（SIGPIPE 恢复默认处置两侧实测 141；写错误一次性诊断+rc2、`-s` 不抑制、stderr 失败忽略均实测；`--line-buffered` 每行刷新已接线，缓冲效果不属字节级差分） |
-| M2-T12 | 颜色（TTY 检测、GREP_COLORS、`--color` 效果与非法值全复现） | 低 | M2-T6 | 伪终端差分 | 差分（待补） | TODO（解析已就位，效果未实现） |
+| M2-T12 | 颜色（TTY 检测、GREP_COLORS、`--color` 效果与非法值全复现） | 低 | M2-T6 | 伪终端差分 | 差分（待补） | **L-DONE**（效果全落地：SGR 序列含 `\x1b[K`/`ne` 变体、GREP_COLORS 语法（中止/未知名/空名/mt 顺序/rv/ne）、legacy GREP_COLOR + 弃用警告（指针相等等价判据、-s 不抑制）、auto 三条件（possibly_tty/TERM/isatty）、体着色 middle/tail/mid 回绕等价/rv 互换/失衡 quirk、头/组分隔/-c/-l 着色、WHEN 全别名 + 非法值帮助怪癖接线；**同批既有缺口修复**：`-T` 对齐宽度（非常规 19 位/常规 st_size 位数）与空行 tab 规则（GNU len!=0）、`-f` 解析循环内即读（die 先于 help、-s 不抑制）、dev_null 消息门控；探测 probeC1–C3 ~70 点固化「color 输出实测语义基线」8 条；差分 CO01–CO75 + PTY01–PTY11（script pty harness，软跳过）+ color/format/args 单测；边界：`-v -o` 病态登记、pty 混合流禁入、着色区间逐记录重算（M5-T4）；macOS VERIFY） |
 
 ## M3 平台与文件系统
 
