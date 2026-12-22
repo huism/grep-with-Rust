@@ -282,6 +282,30 @@ pub(crate) fn class_end(p: &[u8], start: usize) -> usize {
 ///     （dfa.c 检查无条件；laststart 假 → 无警告、runner 发小写错误）；
 ///     minrep==0 → ε 移除锚（`x${0}y` ≡ "xy"）；minrep≥1 → 剥离花括号
 ///     保留锚（`x${2}` ≡ "x" 行尾；`x${2}y` 永不匹配）。
+/// - **断言量化族**（D16，M4-T4 实测锁定——未分组 `\b`/`\B`（GNU
+///   LIMWORD/NOTLIMWORD）紧随 `*`/`?`/`+`/`{...}`）：GNU 引擎按 locale
+///   分叉——C locale 走自有 DFA（树语义：`{1}` 展开空 ≡ 裸断言、`*`/`?`
+///   ≡ ε 移除），UTF-8/多字节 locale LIMWORD 在树 → dfasupported=false →
+///   glibc 回退（RE_SYNTAX_EGREP：`*?+` ≡ required 断言、有效区间恒死、
+///   溢出 dfaerror 小写）。grep-rs 对齐 glibc/多字节语义（多数 locale）：
+///   - `*`/`?`/`+` → 剥离量词、保留断言（required；`+` 双端一致，`*`/`?`
+///     GNU-C ≡ ε 分叉登记）。
+///   - `{0}`/`{0,0}` → ε 移除（GNU 解析期移除断言——LIMWORD 离树、双
+///     locale 皆走自有 DFA → 断言随区间消失）。
+///   - 其余有效区间（`{1}`/`{2}`/`{m,n}`/`{,n}`/`{m,}`/`{0,n≥1}`）→ 死
+///     片段 `$0`（`$` 恒锚——其后字面量永不匹配；GNU-C ≡ 裸断言/ε 分叉
+///     登记）。
+///   - 溢出（maxrep > RE_DUP_MAX）→ `too_big`（GNU dfaerror 小写消息路径
+///     ——保留断言 + 字面量化 `\{`；裸 `x{overflow}` 走 glibc ESIZE 大写
+///     ——断言后与裸形态不同源，实测可辨）。
+///   - 无效形态（`{}`、`{n>m}`、`{n,m}` 后非 `}`、含非数字、未闭合）→
+///     保留断言 + 字面量化 `\{`（无警告；`\b` 前缀翻转 `{}` 命运——裸
+///     `x{}` dfaerror rc2、`x\b{}` 字面化；GNU-UTF8 中段 `\b{2x}`/前导
+///     `\b{}` dead 分叉登记）。
+///   - `\b`/`\B` 不清 laststart（GNU lex 实测）：前导 `\b*`/`\b?`/`\b+`/
+///     `\b{0}`/`\b{1}` 照常告警（`{...}`/操作符 at start）。
+///   - 分组 `(\b){op}`/`(\B){op}` 不属本族（glibc 接受、双端 + 本实现
+///     一致——`*`/`?` ≡ ε、`+` ≡ required、`{0}` ≡ ε、`{1}` ≡ required）。
 /// - 未探测的链式组合（锚移除后再随操作符/花括号、双锚链溢出等）登记为
 ///   病理边缘；`-o`/`-b` 区间在锚后段族走 stage-1 文案，分叉同前导族登记。
 ///
@@ -299,18 +323,124 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
     // anchor_idx：锚字节串在 out 中的起始索引（ε 处置时 truncate 移除）。
     let mut at_seg = false;
     let mut anchor_idx: Option<usize> = None;
+    // D16（M4-T4）断言量化族：末位 token 为未分组 `\b`/`\B`（GNU LIMWORD/
+    // NOTLIMWORD），assert_idx = 断言字节串在 out 中的起始索引（ε/dead 处置
+    // 时 truncate 移除）。GNU lex 的 `\b`/`\B` 不清 laststart——前导操作符/
+    // 花括号告警照常（实测 `\b*`/`\b?`/`\b+`/`\b{0}`/`\b{1}` 模式首均告警）。
+    let mut at_assert = false;
+    let mut assert_idx: Option<usize> = None;
     let mut i = 0;
     while i < pattern.len() {
+        // D16：断言量化区间族预处置（命中即消费并 continue）。
+        if at_assert && pattern[i] == b'{' {
+            // 分类镜像 stage-1 fetch_number_like 判定（M4-T3 锁定），溢出单列：
+            // GNU 对断言后溢出走 dfaerror 小写 "regular expression too big"
+            // （实测 `x\b{99999999999}` 小写；裸 `x{99999999999}` 大写 = glibc
+            // ESIZE——两者不同源，断言后必须走 too_big 小写消息路径）。
+            let (start0, tok1, j1) = fetch_number_like(pattern, i + 1);
+            enum AssertIv {
+                Literal,
+                Overflow,
+                Valid(i64, i64),
+            }
+            let cls = if (start0 == -1 && tok1 != b',') || start0 == -2 {
+                // '{}'（空段）或含非数字（粘性 -2）/未闭合 → 字面量化
+                AssertIv::Literal
+            } else {
+                let start = if start0 == -1 { 0 } else { start0 };
+                let (end, tok2) = if tok1 == b',' {
+                    let (e, t, _) = fetch_number_like(pattern, j1 + 1);
+                    (e, t)
+                } else {
+                    (start, b'}')
+                };
+                if end == -2 || (end != -1 && start > end) || tok2 != b'}' {
+                    // 含非数字 / `{n>m}` / `{n,m}` 后非 '}' → 字面量化
+                    AssertIv::Literal
+                } else if (if end == -1 { start } else { end }) > RE_DUP_MAX as i64 {
+                    AssertIv::Overflow
+                } else {
+                    AssertIv::Valid(start, end)
+                }
+            };
+            match cls {
+                AssertIv::Literal => {
+                    // D16 实测：`\b`/`\B` 后无效形态一律字面量化——`\b` 前缀
+                    // 翻转 `{}` 命运（裸 `x{}` dfaerror rc2 "Invalid content"，
+                    // 但 `x\b{}`/前导 `\b{}` 字面化 rc1；`{2x}`/未闭合/`{n>m}`
+                    // 同走字面量）。保留断言字节 + 转义 `{`；无警告（无效形态
+                    // 在 laststart 检查前即 normal_char 回退）。GNU-UTF8 中段
+                    // `\b{2x}` dead、前导 `\b{}` dead 之分叉登记（D16）。
+                    out.push(b'\\');
+                    out.push(b'{');
+                    i += 1;
+                    laststart = false;
+                    at_assert = false;
+                    assert_idx = None;
+                    at_seg = false;
+                    continue;
+                }
+                AssertIv::Overflow => {
+                    if laststart {
+                        warnings.push("warning: {...} at start of expression".to_string());
+                    }
+                    too_big = true;
+                    out.push(b'\\');
+                    out.push(b'{');
+                    i += 1;
+                    laststart = false;
+                    at_assert = false;
+                    assert_idx = None;
+                    at_seg = false;
+                    continue;
+                }
+                AssertIv::Valid(minrep, maxrep) => {
+                    if laststart {
+                        warnings.push("warning: {...} at start of expression".to_string());
+                    }
+                    let (j, _, _) = dfa_interval(pattern, i);
+                    if let Some(s) = assert_idx.take() {
+                        out.truncate(s);
+                    }
+                    if minrep == 0 && maxrep == 0 {
+                        // {0}/{0,0}：GNU 解析期移除断言（LIMWORD 离树 →
+                        // 双 locale 皆走自有 DFA）→ ε 移除：断言随区间消失
+                    } else {
+                        // 其余有效区间：glibc 回退（GNU-UTF8 实测）恒不匹配
+                        // → 死片段 `$0`（`$` 恒锚——其后字面量永不匹配；
+                        // M4-T3 已证 glibc REG_EXTENDED `$` 中段恒锚）。
+                        // GNU-C 自有 DFA ≡ 裸断言/ε 分叉登记（D16）。
+                        out.extend_from_slice(b"$0");
+                    }
+                    i = j;
+                    laststart = false; // GNU lex REPMN 置 laststart 假
+                    at_assert = false;
+                    assert_idx = None;
+                    at_seg = false;
+                    anchor_idx = None;
+                    continue;
+                }
+            }
+        }
         match pattern[i] {
             b'\\' => {
                 out.push(pattern[i]);
+                let mut word_assert = false;
                 if i + 1 < pattern.len() {
-                    out.push(pattern[i + 1]);
+                    let next = pattern[i + 1];
+                    out.push(next);
                     i += 2;
+                    // D16：GNU lex `\b`/`\B`（LIMWORD/NOTLIMWORD）不清 laststart
+                    word_assert = next == b'b' || next == b'B';
                 } else {
                     i += 1;
                 }
-                laststart = false;
+                if word_assert {
+                    at_assert = true;
+                    assert_idx = Some(out.len() - 2);
+                } else {
+                    laststart = false;
+                }
                 at_seg = false;
                 anchor_idx = None;
             }
@@ -321,6 +451,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 laststart = false;
                 at_seg = false;
                 anchor_idx = None;
+                at_assert = false;
+                assert_idx = None;
             }
             b'^' | b'$' => {
                 if anchor_idx.is_none() {
@@ -329,6 +461,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 out.push(pattern[i]);
                 i += 1;
                 at_seg = true;
+                at_assert = false;
+                assert_idx = None;
                 // laststart 不变（GNU 实测：'^+x' 仍告警；'x$*y' 无告警）
             }
             b'(' => {
@@ -337,6 +471,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 laststart = true;
                 at_seg = false;
                 anchor_idx = None;
+                at_assert = false;
+                assert_idx = None;
             }
             b')' => {
                 out.push(pattern[i]);
@@ -344,6 +480,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 laststart = false;
                 at_seg = false;
                 anchor_idx = None;
+                at_assert = false;
+                assert_idx = None;
             }
             b'|' => {
                 out.push(pattern[i]);
@@ -351,6 +489,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 laststart = true;
                 at_seg = false;
                 anchor_idx = None;
+                at_assert = false;
+                assert_idx = None;
             }
             b'*' | b'+' | b'?' => {
                 if laststart {
@@ -360,7 +500,13 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                     ));
                     // 警告照发（GNU：laststart 即告警，与锚后段族叠加亦然）
                 }
-                if at_seg {
+                if at_assert {
+                    // D16：剥离量词、保留断言——GNU-UTF8（glibc 回退）语义：
+                    // 断言 required、操作符无效（实测 `x\b*`/`x\b?`/`x\b+` vs
+                    // "x" rc0、vs "xy" rc1 ≡ 裸断言）。`+` 双端一致；`*`/`?`
+                    // GNU-C 自有 DFA ≡ ε 移除分叉登记（D16）。laststart 不变
+                    // （GNU lex 操作符不清；`\b**` 链按 GNU 逐 token 告警）。
+                } else if at_seg {
                     // 锚后段首：stage-1 剥离（INDEP_OPS）；stage-2 零宽断言
                     // 重复——链含 `*`/`?` → ε（移除锚串）；`+` → 保留锚
                     // （链状态延续，后续操作符/花括号仍在段首）。
@@ -489,6 +635,8 @@ pub fn normalize_ere(pattern: &[u8]) -> NormScan {
                 laststart = false;
                 at_seg = false;
                 anchor_idx = None;
+                at_assert = false;
+                assert_idx = None;
             }
         }
     }
@@ -1029,6 +1177,173 @@ mod tests {
             assert!(s.warnings.is_empty(), "{pat}");
             assert!(!s.stage1_fatal && !s.too_big, "{pat}");
             assert!(s.bytes.starts_with(b"\\{"), "{pat}: {:?}", s.bytes);
+        }
+    }
+
+    // M4-T4/D16：断言量化族（未分组 `\b`/`\B` + 操作符/区间）。GNU 双引擎
+    // 分叉实测锁定（C=自有 DFA 树语义；UTF-8=glibc 回退），grep-rs 对齐
+    // glibc/多字节语义——完整矩阵见 normalize_ere 文档注释与
+    // docs/COMPATIBILITY.md D16 细化。
+
+    #[test]
+    fn normalize_ere_assert_quant_operators() {
+        // `*`/`?`/`+` → 剥离量词、保留断言（required）；非前导无警告
+        for pat in [b"x\\b*", b"x\\b?", b"x\\b+", b"x\\B*", b"x\\B?", b"x\\B+"] {
+            let s = normalize_ere(pat);
+            assert!(s.warnings.is_empty(), "{pat:?}");
+            assert!(!s.too_big && !s.stage1_fatal, "{pat:?}");
+            assert_eq!(s.bytes, &pat[..pat.len() - 1], "{pat:?}");
+        }
+        // 前导：`\b`/`\B` 不清 laststart → 警告照发
+        let s = normalize_ere(b"\\b*");
+        assert_eq!(
+            s.warnings,
+            vec!["warning: * at start of expression".to_string()]
+        );
+        assert_eq!(s.bytes, b"\\b");
+        let s = normalize_ere(b"\\b?");
+        assert_eq!(
+            s.warnings,
+            vec!["warning: ? at start of expression".to_string()]
+        );
+        assert_eq!(s.bytes, b"\\b");
+        let s = normalize_ere(b"\\B+");
+        assert_eq!(
+            s.warnings,
+            vec!["warning: + at start of expression".to_string()]
+        );
+        assert_eq!(s.bytes, b"\\B");
+        // 中段链：x 清 laststart → 后续 `\b*` 无警告
+        let s = normalize_ere(b"\\bx\\b*");
+        assert!(s.warnings.is_empty());
+        assert_eq!(s.bytes, b"\\bx\\b");
+        // 双操作符链：逐 token 告警（GNU lex 操作符不清 laststart）
+        let s = normalize_ere(b"\\b**");
+        assert_eq!(s.warnings.len(), 2);
+        assert_eq!(s.bytes, b"\\b");
+    }
+
+    #[test]
+    fn normalize_ere_assert_quant_zero() {
+        // `{0}`/`{0,0}` → ε 移除（断言随区间消失；GNU 解析期移除 LIMWORD）
+        let s = normalize_ere(b"x\\b{0}y");
+        assert_eq!(s.bytes, b"xy");
+        assert!(s.warnings.is_empty() && !s.too_big && !s.stage1_fatal);
+        let s = normalize_ere(b"x\\B{0,0}");
+        assert_eq!(s.bytes, b"x");
+        // 前导 `{0}`：警告 + ε 移除 → 空模式（选择一切记录）
+        let s = normalize_ere(b"\\b{0}");
+        assert_eq!(
+            s.warnings,
+            vec!["warning: {...} at start of expression".to_string()]
+        );
+        assert!(s.bytes.is_empty());
+        // 中段双断言：仅移除相邻断言
+        let s = normalize_ere(b"\\bx\\b{0}");
+        assert_eq!(s.bytes, b"\\bx");
+        assert!(s.warnings.is_empty());
+    }
+
+    #[test]
+    fn normalize_ere_assert_quant_dead() {
+        // 其余有效区间 → 死片段 `$0`（glibc 回退恒不匹配；GNU-C 分叉登记）
+        for pat in [
+            b"x\\b{1}".as_slice(),
+            b"x\\b{2}",
+            b"x\\b{0,1}",
+            b"x\\b{1,2}",
+            b"x\\b{,3}",
+            b"x\\b{1,}",
+            b"x\\b{0,2}",
+            b"x\\b{2,}",
+            b"x\\B{1}",
+            b"x\\B{0,1}",
+        ] {
+            let s = normalize_ere(pat);
+            assert_eq!(s.bytes, b"x$0", "{pat:?}");
+            assert!(
+                s.warnings.is_empty() && !s.too_big && !s.stage1_fatal,
+                "{pat:?}"
+            );
+        }
+        // 前导：警告 + 死片段（余部照旧——`$` 锚使全模式死）
+        let s = normalize_ere(b"\\b{1}y");
+        assert_eq!(
+            s.warnings,
+            vec!["warning: {...} at start of expression".to_string()]
+        );
+        assert_eq!(s.bytes, b"$0y");
+        let s = normalize_ere(b"\\B{1}");
+        assert_eq!(s.warnings.len(), 1);
+        assert_eq!(s.bytes, b"$0");
+    }
+
+    #[test]
+    fn normalize_ere_assert_quant_invalid() {
+        // 无效形态 → 保留断言 + 字面量化 `\{`（无警告；`\b` 前缀翻转 `{}`
+        // 命运——裸 `x{}` 为 stage-1 Fatal，断言后字面量化）
+        for pat in [
+            b"x\\b{}".as_slice(),
+            b"x\\b{2,1}",
+            b"x\\b{2x}",
+            b"x\\b{2",
+            b"x\\b{2,3,4}",
+            b"x\\b{2,3x}",
+        ] {
+            let s = normalize_ere(pat);
+            assert!(s.warnings.is_empty(), "{pat:?}");
+            assert!(!s.too_big && !s.stage1_fatal, "{pat:?}");
+            assert!(s.bytes.starts_with(&pat[..3]), "{pat:?}: {:?}", s.bytes);
+            assert!(s.bytes[3..].starts_with(b"\\{"), "{pat:?}: {:?}", s.bytes);
+        }
+        // 前导无效：字面量化（断言保留；余部直落——`}` 不转义）
+        let s = normalize_ere(b"\\b{}");
+        assert!(s.warnings.is_empty());
+        assert_eq!(s.bytes, b"\\b\\{}");
+        let s = normalize_ere(b"\\b{2x}");
+        assert!(s.warnings.is_empty());
+        assert_eq!(s.bytes, b"\\b\\{2x}");
+    }
+
+    #[test]
+    fn normalize_ere_assert_quant_overflow() {
+        // 溢出 → too_big（GNU dfaerror 小写消息路径）+ 保留断言 + 字面量化
+        let s = normalize_ere(b"x\\b{99999999999}");
+        assert!(s.too_big);
+        assert!(s.warnings.is_empty());
+        assert!(s.bytes.starts_with(b"x\\b\\{"));
+        // 前导溢出：警告 + too_big
+        let s = normalize_ere(b"\\b{32768}");
+        assert!(s.too_big);
+        assert_eq!(s.warnings.len(), 1);
+        assert!(s.bytes.starts_with(b"\\b\\{"));
+        // 边界：32767 不溢出 → 死片段（有效区间）
+        let s = normalize_ere(b"x\\b{32767}");
+        assert!(!s.too_big);
+        assert_eq!(s.bytes, b"x$0");
+    }
+
+    #[test]
+    fn normalize_ere_assert_quant_grouped_unchanged() {
+        // 分组形态不属本族：原样透传（glibc 接受；双端 + 本实现一致——
+        // `*`/`?` ≡ ε、`+` ≡ required、`{0}` ≡ ε、`{1}` ≡ required 断言）
+        for pat in [
+            b"x(\\b){1}".as_slice(),
+            b"x(\\b)*",
+            b"x(\\b)+",
+            b"x(\\b)?",
+            b"x(\\b){0}",
+            b"x(\\B){2}",
+            b"[\\b]{1}",
+            // 组内量化作用于组（`)` 清 at_assert）；`x(\b{1})y` 属断言族 → dead
+            b"x((\\b)){1}",
+        ] {
+            let s = normalize_ere(pat);
+            assert_eq!(s.bytes, pat, "{pat:?}");
+            assert!(
+                s.warnings.is_empty() && !s.too_big && !s.stage1_fatal,
+                "{pat:?}"
+            );
         }
     }
 

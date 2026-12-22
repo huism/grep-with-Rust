@@ -34,7 +34,7 @@
 | D13 | Linux | 非 UTF-8 文件名的诊断输出：GNU 输出原始字节；本方曾 lossy 转换 | **已处置**：file_diag/bin_diag 改原始字节 write_all（名字/标签全链路字节精确；数据/前缀路径早已字节精确）；差分 non_utf8_diagnostic_names（N01–N08）验证。**同批发现修复**：长选项空格形式值参数被误作位置参数（parse_long 索引推进；N04 暴露）。边界登记：非 UTF-8 argv[0] 前缀仍 lossy（极罕见，未修） | 已处置（M3-T5） |
 | D14 | Linux | `2>&1` 合并捕获时 stdout/stderr 顺序：GNU 保持处理顺序（stderr 无缓冲、诊断前刷新 stdout）；本方 BufWriter 延迟刷新（合并序=全部 stdout 后全部 stderr） | **已处置**：每条诊断写前刷新 stdout、写后立即刷新 stderr（diag/file_diag/bin_diag 统一）；差分 traversal_merged_stream_order 合并字节一致 | 已处置（M3-T1/T2 同批） |
 | D15 | Linux | UTF-8 locale 下含非法编码字节的记录：GNU 按输出模式分路径——单 token 模式（`a`/`.`/`[ab]`/`\w`）经快速路径命中（行模式抑制+消息+rc0、`-c` 计数、`-l/-L/-q` 原始选中）；`-o` 对全部模式经分段/惰性跳过产出区间（`a\|b` 于 `a\xffb` → `a`+`b` 两区间、偏移跳过非法字节）；`-c`/行模式对多 token 模式（`a\|b`/`(a)`/`a?` 等）不命中（rc1）。PCRE2-UTF 本身对非法主语恒错误（rc=-23 非法字节 / -8 截断序列——真值矩阵实测） | **已处置**（M4-T2）：旧登记「多 token 模式不命中」系早期探针夹具字节错误所致误判——复测锁定 glibc 与 GNU 在**全部形状**（单/多 token、`-o`/`-c`/行/`-v`/`-C` 上下文）矩阵一致：命中判定走正常匹配（`a\|b` 于 `a\xffb` 命中），抑制/消息层按输出路径分型——行模式抑制输出+EOF 消息、`-o` 逐区间检查（坏区间整行区间放弃、有效区间照发）、`-c` 计数不受影响、`-l/-q/-I` 无消息、`-a`/C locale 不检查。上下文粘滞语义（坏行截断 trailing、`used` 分隔符规则）同批落地。详见「locale 与 Unicode 实测语义基线」；差分 U70–U88 + context 单测（drive_bad）验证。**边界登记**：`-m`×编码组合的病态路径（limit_reached 分支未建模粘滞）；GNU 内部分路径谓词不可观测（行为级锁定） | 已处置（M4-T2） |
-| D16 | Linux | ERE 锚后段族病理边缘：(1) 未探测的链式组合——锚 ε 移除后再随操作符/花括号（`x${0}*y`）、双锚链溢出（`x$$${32768}y`）、操作符链后随花括号（`x$*{2}y`）等，stage-2 dfa.c closure 细节未逐一探测，本方按「链状态延续」规则近似；(2) `-o`/`-b` 区间在锚后段族走 GNU stage-1 文案（剥离操作符/`{` 后解析余部），与本方选择语义分叉（同 D4 前导族登记）；(3) GNU 大区间展开缓慢（`a{2,32767}` 树展开超差分 harness 10s 超时——两端行为手动核对一致 rc0 命中，非差异） | 登记；核心族已探测修复并差分固化（B57–B85、单测 normalize_ere_anchor_segment_family）；未探测组合待 M4-T4 模糊测试复核 | M4-T3 登记 / M4-T4 复核 |
+| D16 | Linux | ERE 锚后段族病理边缘：(1) 未探测的链式组合——锚 ε 移除后再随操作符/花括号（`x${0}*y`）、双锚链溢出（`x$$${32768}y`）、操作符链后随花括号（`x$*{2}y`）等，stage-2 dfa.c closure 细节未逐一探测，本方按「链状态延续」规则近似；(2) `-o`/`-b` 区间在锚后段族走 GNU stage-1 文案（剥离操作符/`{` 后解析余部），与本方选择语义分叉（同 D4 前导族登记）——**细化（M4-T4 probeL7 实测）**：`$`/`^` 中段量化（`$*`/`$?`/`^*`/`^?`/`${0}`）选择语义两端一致（ε 移除），但 `-o` 在量化锚不保持于匹配位置时 GNU 发零区间（grepbuf 选择循环 prtext 恒计 n=1/outleft + print_line_middle 跳过零宽区间；机制已核 src/grep.c），本方发区间——分叉锁定为位置相关断言保持语义（非纯句法可建模）；锚保持时（`x$*` 于 "x"）双端正常；(3) GNU 大区间展开缓慢（`a{2,32767}` 树展开超差分 harness 10s 超时——两端行为手动核对一致 rc0 命中，非差异）；(4) **断言量化族（M4-T4 已处置）**：未分组 `\b`/`\B` + `*?+`/`{...}`——GNU 引擎按 locale 分叉（C=自有 DFA 树语义：`{1}`≡裸断言、`*?`≡ε；UTF-8=glibc 回退 RE_SYNTAX_EGREP：`*?+`≡required、有效区间恒死），本方原 rc2 "Invalid preceding regular expression"（glibc REG_EXTENDED 拒 `\b{op}`——ctest 双路径实测根因）；现 normalize_ere 处置：`*?+` 剥操作符、`{0}` ε 移除、其余有效区间死片段 `$0`、溢出小写 too_big、无效形态字面量化（`\b` 前缀翻转 `{}` 命运）、laststart 保持告警——对齐 GNU-UTF8 目标（C-locale 分叉登记；完整矩阵见基线节 15） | 登记 + 断言量化族已处置（M4-T4：AQ01–AQ30 差分 + normalize_ere_assert_quant_* 单测 6 组）；`$`/`^` -o 零区间分叉锁定登记；剩余链式组合待模糊测试复核 | M4-T3 登记 / M4-T4 复核（断言量化族已处置） |
 
 ## 行为矩阵
 
@@ -55,7 +55,7 @@
 | 参数 | 缺参/未知选项文案（短：`invalid option -- 'X'`；长：`unrecognized option`；+Usage 行用 basename）；长选项缩写全规则（精确优先/前缀按表序/等价类归首/歧义消息含完整 token（带 `=值`）+候选列表排除等价项/`requires an argument`·`doesn't allow an argument` 用解析后全名/required 消费下一 argv（dash-like 亦消费）/optional 仅 `=`）；`-u`/`--unix-byte-offsets` 遗留警告（每次出现一条，`-s`/`-q` 不抑制） | GNU 一致（glibc getopt_long 规则 C 程序实测 + src/grep.c 表核对） | E01,E02,E04,E05,A01–A35,args 单测 | L-DONE | VERIFY |
 | 匹配 | 默认 BRE、`-G`、反向引用 `\1- \9`、区间；GNU 分叉归一化（段首 `\{` 字面量化、连续重复 `\(`…`\)` 包裹、深度 0 `)` 文案修正——D9 已处置） | GNU 一致（RE_SYNTAX_GREP 源码核对 + probe11–13；边界 D6/D9 登记） | T09,M13,RX15–RX34,engine 单测 | L-DONE | VERIFY（Apple 反向引用支持待测） |
 | 诊断 | stage-1 正则错误发射：裸 `{prog}: {msg}`（glibc 与 GNU 文案逐码一致）；全部错误按模式序发射后 exit(2)（stage-2 警告/too-big 全不发）；`-f` 来源 `{文件}:{行号}: ` 前缀（去重保留首现 origin；`-f -` → `-`）；`-s`/`-q` 不抑制；`-P` 无前缀 | GNU 一致（probe10–13 + grep.c/dfasearch.c/regcomp.c 核对） | RX01–RX61,差分 | L-DONE | VERIFY |
-| 匹配 | `-E` ERE、最左最长（`a\|ab` 于 `ab` → `ab`）；花括号/操作符两阶段管线（前导有效区间警告+退化、无效字面量化、非前导 stage-1 分类、锚后段族 ε/保留锚、溢出小写错误、`{0}` 退化移除前件） | GNU 一致（dfa.c/regcomp.c 源码核对 + 探测矩阵；边界 D4/D16） | T10,M12,B01–B90,engine 单测 | L-DONE | VERIFY |
+| 匹配 | `-E` ERE、最左最长（`a\|ab` 于 `ab` → `ab`）；花括号/操作符两阶段管线（前导有效区间警告+退化、无效字面量化、非前导 stage-1 分类、锚后段族 ε/保留锚、溢出小写错误、`{0}` 退化移除前件）；断言量化族（未分组 `\b`/`\B` + 操作符/区间——GNU 引擎 locale 分叉对齐 glibc/多字节语义，基线节 15） | GNU 一致（dfa.c/regcomp.c/dfasearch.c 源码核对 + 探测矩阵；边界 D4/D16） | T10,M12,B01–B90,AQ01–AQ30,engine 单测 | L-DONE | VERIFY |
 | 匹配 | `-F` 固定串、同起始最长优先 | GNU 一致 | T03,M09 | L-DONE | VERIFY |
 | 匹配 | `-v`、`-x`（覆盖语义=最左匹配覆盖整行，交替模式实测一致）、空模式 | GNU 一致 | T04,T05,M01,M03,M11 | L-DONE | VERIFY |
 | 匹配 | `-w`：最左「边界有效」搜索（非事后检查）；**词构成=locale 感知**（多字节 locale：iswalnum+`_`——é/中/µ/ß/ñ 词、²/½/₀ 非、无效字节非词；单字节 locale 逐字节）；**零宽候选须字符边界对齐**（GNU DFA 字符对齐：`-w ''` 于 "²" rc0、"中" rc1、"a" rc1；零宽不计入 `-o`） | GNU 一致（probeL2/L4/L5 + U50–U61） | W01–W06,U50–U61,engine/uni 单测 | L-DONE | VERIFY |
@@ -390,6 +390,46 @@ M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记�
     已按此渲染（差分归一化 @PROG@ 覆盖两者）。
 14. **大区间展开性能**：`a{2,32767}` 两端行为一致（rc0 命中 "aa"，手动
     核对）但 GNU 树展开超差分 harness 10s 超时——不入自动矩阵（D16 登记）。
+15. **断言量化族**（D16 细化，M4-T4 复核——探测批次 probeL7/probeL8/ctest
+    glibc 双路径 + 源码核对 src/dfasearch.c GEAcompile/dfasupported、
+    lib/dfa.c closure/epsclosure）：未分组 `\b`/`\B`（GNU LIMWORD/
+    NOTLIMWORD）紧随 `*`/`?`/`+`/`{...}`。**GNU 引擎按 locale 分叉**：
+    - C locale：自有 DFA 树语义——`{1}`/`{2}` 展开空 ≡ 裸断言（`x\b{1}`
+      于 "x" rc0）、`*`/`?` ≡ ε 移除（`x\b*` 于 "xy" rc0）、`+` ≡ required
+      （`x\b+` 于 "xy" rc1）、`{0}` ≡ ε 移除（解析期 LIMWORD 离树 →
+      dfasupported=true 双 locale 皆走自有 DFA → `{0}` 族双端一致）。
+    - UTF-8/多字节 locale：LIMWORD 在树 → `dfasupported=false` → glibc
+      回退（`re_set_syntax(RE_SYNTAX_EGREP)` + `re_compile_pattern`——
+      ctest 双路径实测：REG_EXTENDED 拒 `\b{op}` rc13 "Invalid preceding
+      regular expression"，RE_SYNTAX_EGREP 接受）：`*?+` ≡ required 断言
+      （`x\b*` 于 "xy" rc1）、有效区间恒死（re_search 全 -1：`{1}`/`{2}`/
+      `{0,1}`/`{0,2}`/`{,3}`/`{1,}`/`\B{1}` 等）、溢出 dfaerror 小写。
+    grep-rs 对齐 glibc/多字节语义（normalize_ere 断言量化族处置）：
+    - `*`/`?`/`+` → 剥离量词保留断言（required；`+` 双端一致，`*`/`?`
+      GNU-C ≡ ε 分叉登记）。
+    - `{0}`/`{0,0}` → ε 移除（断言随区间消失——双端一致）。
+    - 其余有效区间 → 死片段 `$0`（`$` 恒锚——其后字面量永不匹配，全模式
+      死；GNU-C ≡ 裸断言/ε 分叉登记）。
+    - 溢出 → too_big 小写消息路径（保留断言 + 字面量化 `\{`；裸
+      `x{99999999999}` 走 glibc ESIZE **大写**——断言后小写，不同源实测
+      可辨）。
+    - 无效形态（`{}`、`{n>m}`、`{n,m}` 后非 `}`、含非数字、未闭合）→
+      保留断言 + 字面量化 `\{`（无警告；**`\b` 前缀翻转 `{}` 命运**——裸
+      `x{}` dfaerror rc2 "Invalid content"、`x\b{}`/前导 `\b{}` 字面化
+      rc1；GNU-UTF8 中段 `x\b{2x}`/前导 `\b{}` dead、GNU-C 字面量之分叉
+      登记）。
+    - `\b`/`\B` 不清 laststart（GNU lex 实测）：前导 `\b*`/`\b?`/`\b+`/
+      `\b{0}`/`\b{1}` 照常告警（操作符/`{...}` at start of expression；
+      `\b**` 逐 token 两警告）。
+    - 分组 `(\b){op}`/`((\b)){1}` 不属本族（glibc 接受、双端 + 本实现
+      一致：`*`/`?` ≡ ε、`+` ≡ required、`{0}` ≡ ε、`{1}` ≡ required
+      断言；`(`…`)` 边界清断言链）。
+    - 死模式族行为（`$0` 片段）实测全模式一致：-v 反转选中一切 rc0、
+      -c 计 0 rc1、-o/-l/-L/-q/-C/-w/-i/--color/多模式 dead+live（live
+      生效）均自然一致。
+    - 差分固化：AQ01–AQ15（C locale 双端一致形态）+ AQ20–AQ30
+      （en_US.utf8 分叉形态，本端 == GNU-UTF8 目标）；分叉且双 GNU
+      引擎不一致形态（`x\b{}` 于 "x{}" 等）不入差分（本登记）。
 
 ## BRE 归一化与 stage-1 错误发射实测语义基线（GNU grep 3.11，2026-12-22 探测批次 probe10–probe13 + 源码核对 lib/regcomp.c、src/grep.c、src/dfasearch.c）
 

@@ -3096,3 +3096,72 @@ fn color_pty_auto_cases() {
         &f,
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4-T4/D16：断言量化族（未分组 `\b`/`\B` + `*`/`?`/`+`/`{...}`）
+//
+// GNU grep 3.11 引擎按 locale 分叉（实测锁定，probeL8/ctest）：
+// - C locale：自有 DFA（树语义）——`{1}` 展开空 ≡ 裸断言、`*`/`?` ≡ ε
+//   移除、`{0}` ≡ ε 移除（解析期 LIMWORD 离树 → 双端同走自有 DFA）。
+// - UTF-8/多字节 locale：LIMWORD 在树 → dfasupported=false → glibc 回退
+//   （RE_SYNTAX_EGREP）——`*?+` ≡ required 断言、有效区间恒死、溢出
+//   dfaerror 小写。
+// grep-rs 对齐 glibc/多字节语义。本组差分用例分两批：
+// - C locale（diff_case）：双引擎一致 + 自有 DFA 一致形态；
+// - en_US.utf8（diff_case_locale）：分叉形态（grep-rs == GNU-UTF8 目标）。
+// 分叉且双端不一致的形态（`x\b{}` vs "x{}"、`x\b{2x}` vs "x{2x}" 等
+// GNU-C 字面量 / GNU-UTF8 dead）不做差分——登记于 COMPATIBILITY D16。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ere_assert_quant_cases() {
+    // —— C locale：双引擎/自有 DFA 一致形态 ——
+    // {0}/{0,0} ≡ ε 移除（解析期断言消失 → 选择 ≡ 裸 x）
+    diff_case("AQ01", &[b"-E", b"-e", b"x\\b{0}"], b"xy\nx\nz\n", &[]);
+    diff_case("AQ02", &[b"-E", b"-e", b"x\\B{0,0}"], b"xy\nz\n", &[]);
+    // `+` → required 断言（双端一致：C 自有 DFA 与 glibc 回退同语义）
+    diff_case("AQ03", &[b"-E", b"-e", b"x\\b+"], b"xy\n", &[]); // rc1
+    diff_case("AQ04", &[b"-E", b"-e", b"x\\b+"], b"x\n", &[]); // rc0
+    diff_case("AQ05", &[b"-E", b"-e", b"x\\B+"], b"x\n", &[]); // rc1（\B EOL 失败）
+    diff_case("AQ06", &[b"-E", b"-e", b"x\\B+"], b"xy\n", &[]); // rc0
+    // 无效形态字面量化（`\b` 前缀翻转 `{}` 命运：裸 x{} 为 rc2 错误）
+    diff_case("AQ07", &[b"-E", b"-e", b"x\\b{}"], b"x\n", &[]); // rc1（字面 {}）
+    diff_case("AQ08", &[b"-E", b"-e", b"x\\b{}"], b"x{}\n", &[]); // rc0（C 字面量）
+    // 溢出：dfaerror 小写消息（断言后与裸 ESIZE 大写不同源）
+    diff_case("AQ09", &[b"-E", b"-e", b"x\\b{99999999999}"], b"x\n", &[]);
+    // 前导警告（\b/\B 不清 laststart）：`*` at start + ε ≡ 选择一切
+    diff_case("AQ10", &[b"-E", b"-e", b"\\b*"], b"x\n", &[]);
+    diff_case("AQ11", &[b"-E", b"-e", b"\\b{0}"], b"x\n", &[]); // {...} at start + ε
+    // 分组形态（glibc 接受、双端 + 本实现一致）
+    diff_case("AQ12", &[b"-E", b"-e", b"x(\\b){1}"], b"x\nxy\n", &[]); // rc0 "x"
+    diff_case("AQ13", &[b"-E", b"-e", b"x(\\b)*"], b"xy\n", &[]); // ≡ ε → rc0
+    // 前导无效区间：字面量化（双端一致 rc0）
+    diff_case("AQ14", &[b"-E", b"-e", b"x\\b{2,1}"], b"x{2,1}\n", &[]);
+    diff_case("AQ15", &[b"-E", b"-e", b"\\b{2,1}"], b"x{2,1}\n", &[]);
+}
+
+#[test]
+fn ere_assert_quant_utf8_cases() {
+    // —— en_US.utf8：分叉形态（grep-rs 对齐 GNU-UTF8/glibc 回退目标）——
+    // `*`/`?` → required 断言（GNU-C ≡ ε 分叉，不在 C 组差分）
+    diff_case_locale("AQ20", "en_US.utf8", &[s("-E"), s("x\\b*")], b"xy\n"); // rc1
+    diff_case_locale("AQ21", "en_US.utf8", &[s("-E"), s("x\\b?")], b"xy\n"); // rc1
+    diff_case_locale("AQ22", "en_US.utf8", &[s("-E"), s("x\\B*")], b"x\n"); // rc1
+    // 有效区间 → 死（glibc 恒不匹配）
+    diff_case_locale("AQ23", "en_US.utf8", &[s("-E"), s("x\\b{1}")], b"x\n");
+    diff_case_locale("AQ24", "en_US.utf8", &[s("-E"), s("x\\b{0,1}")], b"xy\n");
+    diff_case_locale("AQ25", "en_US.utf8", &[s("-E"), s("x\\B{1}")], b"xy\n");
+    // 前导死 + 警告
+    diff_case_locale("AQ26", "en_US.utf8", &[s("-E"), s("\\b{1}")], b"x\n");
+    // 死模式族行为：-v 反转选中一切、-c 计 0、多模式 dead+live
+    diff_case_locale("AQ27", "en_US.utf8", &[s("-vc"), s("x\\b{1}")], b"x\ny\n"); // 2 rc0
+    diff_case_locale("AQ28", "en_US.utf8", &[s("-c"), s("x\\b{1}")], b"x\n"); // 0 rc1
+    diff_case_locale(
+        "AQ29",
+        "en_US.utf8",
+        &[s("-e"), s("\\b{1}"), s("-e"), s("y")],
+        b"z\ny\n",
+    ); // 仅 "y" rc0
+    // 死片段在分组/类内不破坏编译
+    diff_case_locale("AQ30", "en_US.utf8", &[s("-E"), s("x(\\b{1})y")], b"xy\n");
+}
