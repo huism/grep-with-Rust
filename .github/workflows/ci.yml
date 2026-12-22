@@ -3,7 +3,8 @@
 # - 矩阵：Linux x86_64/arm64 + macOS arm64/intel（原生 runner，非容器）。
 # - 差分测试仅在 Linux job 显式运行：参照 GNU grep 3.11（ubuntu-24.04 系
 #   /usr/bin/grep；harness 与 fixture 脚本均自校验 --version 含 "GNU grep"，
-#   找不到参照必须失败——CLAUDE.md 约定）。macOS job 只跑构建/单测/CLI：
+#   找不到参照必须失败——CLAUDE.md 约定）。macOS job 只跑构建/单测/CLI/
+#   文档示例：
 #   macOS 基线为 Apple grep（待实测，M3-T4/T6/T7），且本实现错误文案与
 #   行为对齐 glibc（COMPATIBILITY D9/D15），与 macOS libc 不同源。
 # - 安全：action 全部按完整 commit SHA 固定（dependabot github-actions
@@ -51,10 +52,13 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: build (release)
         run: cargo build --locked --release
-      - name: unit + CLI tests (no differential; macOS baseline pending)
+      - name: docs (rustdoc)
+        run: cargo doc --locked --workspace --no-deps
+      - name: unit + CLI + doc-example tests (no differential; macOS baseline pending)
         run: |
           cargo test --locked --lib
           cargo test --locked --test cli
+          cargo test --locked --test docs_examples
 
   differential:
     name: differential (GNU reference, ${{ matrix.os }})

@@ -1,0 +1,47 @@
+# 变更日志（Changelog）
+
+本文件格式基于 [Keep a Changelog](https://keepachangelog.com/)，版本号尽力
+遵循语义化版本。项目处于开发阶段（0.1.0，未发布）；以下按里程碑汇总，
+逐批次详细记录见 [docs/PROGRESS.md](docs/PROGRESS.md) 历史简记。
+
+## [未发布] —— 0.1.0（开发中）
+
+### 新增
+
+- **M0 基线**：仓库骨架（`cc` 分支）、参照身份校验（GNU grep 3.11，md5
+  固化）、进度文档三件套（PROGRESS/ROADMAP/COMPATIBILITY）、最小可运行
+  CLI 与首批真实测试；FFI 方案（`native/posix.c` 垫片 + `build.rs` +
+  libc，不用 regex crate 作主引擎）。
+- **M1 核心搜索**：标准输入/文件/多模式/固定字符串/BRE/ERE/基本输出/退出
+  码；完整 GNU getopt 兼容解析（排列/连写/缩写/冲突检测）；多输入模型与
+  前缀规则；上下文状态机（分组分隔/文件边界/`-m` 交互）；`-q/-c/-l/-L`
+  优先级与早停；退出码聚合。
+- **M2 输出与控制**：前缀（`-H/-h/--label/-T/-Z`）、统计、上下文、提前结
+  束、缓冲、错误优先级；`--color` 效果全组（SGR 序列、GREP_COLORS 语法
+  镜像、legacy GREP_COLOR + 弃用警告、auto 三条件判定；pty 差分 harness）。
+- **M3 平台与文件系统**：递归遍历（`-r/-R/-d/-D`、include/exclude 过滤、
+  环检测）、符号链接语义、二进制检测（窗口 98304 实测）、非 UTF-8 诊断
+  名字节精确化、模式 LF 拆分。macOS 专属项（M3-T4/T6/T7）待实测。
+- **M4 语义补齐**：locale 与 Unicode（`-iF` 折叠、`-w` 词构成、编码错误
+  抑制/消息分层、上下文粘滞语义）；`-P` PCRE2（dlopen 系统库）；stage-1
+  错误文案对齐（glibc regerror ≡ GNU bundled 表逐码一致）与 `-f` 来源
+  前缀；ERE 花括号/操作符两阶段管线归一化（normalize_ere/normalize_bre）；
+  D16 复核（断言量化族、多锚链模型、组内 es 段首形状处置；回退触发面与
+  `-o` 分支首退化区间登记）；固定种子模糊测试基建 + 长记录差分用例
+  （LR01–LR11）。
+- **M5 验收（进行中）**：M5-T1 CI 矩阵落地（4 原生 OS + 显式差分 + MSRV +
+  actionlint + dependabot；首跑待实测）；M5-T2 文档组（README、
+  man/grep-rs.1、CONTRIBUTING、SECURITY、CHANGELOG、THIRD-PARTY、文档示例
+  纳入冒烟测试、D10 帮助复核）。
+
+### 已知差异（登记）
+
+- 帮助/版本文本如实报告本项目身份，有意不冒充 GNU 全文（D10）。
+- 完整差异登记（D1–D16）与病理边界：见
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
+
+### 待办
+
+- M5-T3 供应链审计（cargo audit / cargo deny）、M5-T4 性能报告、M5-T5
+  恢复演练、M5-T6 候选构建；macOS 全部条目待实测。
+- 许可证：发布前待决项（不虚构授权）。

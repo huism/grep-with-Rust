@@ -1,0 +1,374 @@
+.TH GREP-RS 1 2026-12-23 "grep-rs 0.1.0" "grep-rs user manual"
+.SH NAME
+grep-rs \- search files for lines matching a pattern (Rust re-implementation of grep)
+.SH SYNOPSIS
+.B grep-rs
+[\fIOPTION\fR]... \fIPATTERN\fR [\fIFILE\fR]...
+.br
+.B grep-rs
+[\fIOPTION\fR]... [\fB-e\fR \fIPATTERN\fR | \fB-f\fR \fIFILE\fR]... [\fIFILE\fR]...
+.SH DESCRIPTION
+.B grep-rs
+searches each
+.IR FILE
+for lines matching
+.IR PATTERN ,
+and writes matching lines to standard output.
+With no
+.IR FILE ,
+or when
+.IR FILE
+is
+.BR \- ,
+standard input is read.
+.PP
+This is a Rust re-implementation of grep. It is not GNU software and is not
+affiliated with the GNU Project or Apple. Behavior targets: GNU grep 3.11 on
+Linux (reference
+.BR /usr/bin/grep );
+Apple
+.BR /usr/bin/grep
+on macOS (unverified).
+.PP
+Backends: BRE/ERE go through the platform libc POSIX
+.BR regcomp (3)/BR
+.BR regexec (3)
+(leftmost-longest semantics, back-references supported);
+.BR \-F
+is pure Rust;
+.BR \-P
+loads the system
+.B libpcre2-8
+at run time via
+.BR dlopen (3)
+(a clear error is reported when it is missing; it is not bundled).
+Help and version text report this project's identity honestly and
+intentionally do not mirror the full GNU text (registered difference D10);
+option behavior aligns with GNU grep 3.11.
+.SH OPTIONS
+.SS Pattern selection
+.TP
+.BR \-E ", " \-\-extended-regexp
+PATTERNS are extended regular expressions.
+.TP
+.BR \-F ", " \-\-fixed\-strings ", " \-\-fixed\-regexp
+PATTERNS are strings.
+.TP
+.BR \-G ", " \-\-basic\-regexp
+PATTERNS are basic regular expressions (the default).
+.TP
+.BR \-P ", " \-\-perl\-regexp
+PATTERNS are Perl-compatible regular expressions; requires
+.B libpcre2-8
+at run time (dynamic loading).
+.TP
+.BR \-e ", " \-\-regexp =\fIPATTERN
+Use
+.IR PATTERN
+for matching; repeatable.
+.TP
+.BR \-f ", " \-\-file =\fIFILE
+Take PATTERNS from
+.IR FILE .
+.TP
+.BR \-i ", " \-\-ignore\-case
+Ignore case distinctions in patterns and data.
+.TP
+.B \-\-no\-ignore\-case
+Do not ignore case distinctions (default).
+.TP
+.BR \-v ", " \-\-invert\-match
+Select non-matching lines.
+.TP
+.BR \-w ", " \-\-word\-regexp
+Select only matches that form whole words.
+.TP
+.BR \-x ", " \-\-line\-regexp
+Select only matches that are whole lines.
+.TP
+.BR \-z ", " \-\-null\-data
+A data line ends in a 0 byte, not a newline.
+.SS Output control
+.TP
+.BR \-m ", " \-\-max\-count =\fINUM
+Stop after
+.IR NUM
+selected lines.
+.TP
+.BR \-b ", " \-\-byte\-offset
+Print the 0-based byte offset within the input file before each line of output.
+.TP
+.BR \-n ", " \-\-line\-number
+Print the line number with output lines.
+.TP
+.B \-\-line\-buffered
+Flush output on every line.
+.TP
+.BR \-H ", " \-\-with\-filename
+Print the file name with output lines.
+.TP
+.BR \-h ", " \-\-no\-filename
+Suppress the file name prefix on output.
+.TP
+.B \-\-label =\fILABEL
+Use
+.IR LABEL
+as the file name prefix for standard input.
+.TP
+.BR \-o ", " \-\-only\-matching
+Show only the nonempty parts of lines that match.
+.TP
+.BR \-q ", " \-\-quiet ", " \-\-silent
+Suppress all normal output; exit immediately on the first match.
+.TP
+.BR \-c ", " \-\-count
+Print only a count of selected lines per file.
+.TP
+.BR \-l ", " \-\-files\-with\-matches
+Print only the names of files with selected lines.
+.TP
+.BR \-L ", " \-\-files\-without\-match
+Print only the names of files with no selected lines.
+.TP
+.BR \-T ", " \-\-initial\-tab
+Make tabs line up (if needed).
+.TP
+.BR \-Z ", " \-\-null
+Output a 0 byte after file name.
+.TP
+.BR \-\-color [= WHEN ], " " \-\-colour [= WHEN]
+Highlight matching text.
+.IR WHEN
+is one of
+.BR always ", " yes ", " force ", " never ", " no ", " none ", " auto ", " tty ", " if\-tty
+(case-insensitive); with no value, equivalent to
+.BR auto .
+Honors
+.B GREP_COLORS
+and the legacy
+.B GREP_COLOR
+(see also
+.BR ENVIRONMENT ).
+An invalid value prints the help text and exits 0 (GNU quirk reproduced;
+the text is an intentional difference, D10).
+.SS Context control
+.TP
+.BR \-B ", " \-\-before\-context =\fINUM
+Print
+.IR NUM
+lines of leading context.
+.TP
+.BR \-A ", " \-\-after\-context =\fINUM
+Print
+.IR NUM
+lines of trailing context.
+.TP
+.BR \-C ", " \-\-context =\fINUM
+Print
+.IR NUM
+lines of output context.
+.TP
+.BI \- NUM
+Same as
+.BR \-\-context= NUM .
+.TP
+.B \-\-group\-separator =\fISEP
+Print
+.IR SEP
+on the line between groups of matches with context.
+.TP
+.B \-\-no\-group\-separator
+Do not print a separator for matches with context.
+.SS Traversal and directories
+.TP
+.BR \-r ", " \-\-recursive
+Like
+.BR \-\-directories = recurse .
+.TP
+.BR \-R ", " \-\-dereference\-recursive
+Likewise, but follow all symbolic links.
+.TP
+.BR \-d ", " \-\-directories =\fIACTION
+How to handle directories;
+.IR ACTION
+is one of
+.BR read ", " recurse ", " skip
+(an invalid action reports the aligned argument-error text).
+.TP
+.BR \-D ", " \-\-devices =\fIACTION
+How to handle devices, FIFOs and sockets;
+.IR ACTION
+is one of
+.BR read ", " skip
+(an unknown method reports the aligned error, matching GNU 3.11).
+.TP
+.B \-\-include =\fIGLOB
+Search only files matching
+.IR GLOB .
+.TP
+.B \-\-exclude =\fIGLOB
+Skip files matching
+.IR GLOB .
+.TP
+.B \-\-exclude\-from =\fIFILE
+Skip files matching any pattern in
+.IR FILE .
+.TP
+.B \-\-exclude\-dir =\fIGLOB
+Skip directories matching
+.IR GLOB .
+.SS Binary detection
+.TP
+.B \-\-binary\-files =\fITYPE
+Assume that binary files are
+.IR TYPE :
+.BR without\-match ", " text
+or
+.BR binary .
+.TP
+.BR \-a ", " \-\-text
+Equivalent to
+.BR \-\-binary\-files = text .
+.TP
+.B \-I
+Equivalent to
+.BR \-\-binary\-files = without\-match .
+.SS Miscellaneous
+.TP
+.BR \-s ", " \-\-no\-messages
+Suppress error messages about nonexistent or unreadable files.
+.TP
+.BR \-U ", " \-\-binary
+Do not strip CR characters at EOL (MSDOS/Windows); a legacy no-op
+equivalent in GNU grep 3.x, reproduced here.
+.TP
+.B \-u
+Obsolete alias related to
+.BR \-\-unix\-byte\-offsets ;
+accepted with a warning, matching GNU grep 3.11.
+.TP
+.BR \-V ", " \-\-version
+Display version information and exit.
+.TP
+.B \-\-help
+Display this project's help text and exit (intentional difference from the
+full GNU help text, D10).
+.PP
+Long-option abbreviations, ambiguity lists and argument forms follow GNU
+getopt_long semantics (registered and tested, D8). The full GNU long-option
+names are accepted where implemented; unimplemented GNU options report the
+aligned error text.
+.SH EXIT STATUS
+.TP
+.B 0
+One or more lines were selected (also for
+.BR \-q
+exiting early on a match).
+.TP
+.B 1
+No lines were selected.
+.TP
+.B 2
+An error occurred (all errors are emitted in pattern order before
+exit(2);
+.BR \-s
+/
+.B \-q
+do not suppress warnings).
+.SH COMPATIBILITY
+Linux: behavior targets GNU grep 3.11. macOS: targets Apple
+.BR /usr/bin/grep
+(unverified on the development host). Registered differences, pathological
+combinations and platform approximations are listed in
+.BR docs/COMPATIBILITY.md
+(difficulty register D1\(enD16, status matrix, and measured-semantics
+baselines). The help/version texts intentionally differ (D10).
+.SH ENVIRONMENT
+.TP
+.B GREP_COLORS
+Screen/output colors for
+.BR \-\-color ;
+spec syntax and names mirror GNU grep 3.11
+.B color_dict
+(`name[=value][:name[=value]...]`, values `;`/digits only):
+.B mt
+(both selected/context match text),
+.BR ms
+(selected matched text),
+.BR mc
+(context matched text),
+.BR fn
+(filename),
+.BR ln
+(line number),
+.BR bn
+(byte offset),
+.BR se
+(separator),
+.BR sl
+(selected lines),
+.BR cx
+(context lines),
+.BR rv
+(with
+.BR \-v ,
+reverses
+.BR sl / cx ),
+.BR ne
+(no erase-in-line on SGR sequences).
+An abort criterion mirrors GNU (invalid character in a value, leading
+`=`, or a second `=` within one segment stops parsing; already-applied
+segments are kept).
+.TP
+.B GREP_COLOR
+Legacy single-number color (deprecated equivalent, reproduced with GNU's
+pointer-equality warning criterion).
+.TP
+.B LC_ALL , LC_COLLATE , LC_CTYPE , LC_MESSAGES
+Locale selection (setlocale); multibyte locales affect case folding, word
+composition and encoding-error diagnostics (see docs/COMPATIBILITY.md).
+.TP
+.BR TERM
+Part of the
+.B \-\-color =auto
+detection.
+.PP
+.B GREP_OPTIONS
+is ignored (GNU grep 3.11 behavior, verified).
+.SH EXAMPLES
+The examples mirror README.md and are exercised by the smoke test
+.BR tests/docs_examples.rs .
+They assume an isolated directory with a fixture file
+.I data.txt
+containing the lines
+.BR abc ,
+.B abd
+and
+.BR xyz .
+.PP
+.nf
+grep-rs -E 'ab' data.txt        # -> abc, abd; rc 0
+grep-rs -v 'ab' data.txt        # -> xyz; rc 0
+grep-rs -c 'ab' data.txt        # -> 2; rc 0
+grep-rs 'q' data.txt            # -> (no output); rc 1
+grep-rs -w 'ab' data.txt        # -> (no output; not a whole word); rc 1
+grep-rs -n 'xyz' data.txt       # -> 3:xyz; rc 0
+grep-rs -o 'bc' data.txt        # -> bc; rc 0
+grep-rs -F 'abd' < data.txt     # -> abd; rc 0
+grep-rs -e xyz -e abd data.txt  # -> abd, xyz (file order); rc 0
+grep-rs -C 1 'b' ctx.txt        # with a/b/c/d: -> a, b, c; rc 0
+.fi
+.SH LICENSE
+Undetermined. This project is a private learning exercise; the license is a
+pre-release pending item and no license grant is implied until one is chosen
+and added (no fake authorization is claimed).
+.SH DOCUMENTATION
+Repository files:
+.BR README.md ,
+.BR CONTRIBUTING.md ,
+.BR SECURITY.md ,
+.BR CHANGELOG.md ,
+.BR THIRD-PARTY.md ,
+docs/COMPATIBILITY.md, docs/PROGRESS.md, docs/ROADMAP.md.
+Rendering of this man page is unverified on the development host
+(no man/groff tooling available there).
