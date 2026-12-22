@@ -1,0 +1,19 @@
+[package]
+name = "grep-rs"
+version = "0.1.0"
+edition = "2024"
+# MSRV：edition 2024 需要 1.85；依赖若要求更高则上调并在 CI 验证（M5-T1）。
+rust-version = "1.85.0"
+description = "grep 的 Rust 重写（Linux 对齐 GNU grep 3.11，macOS 对齐 Apple grep；学习项目）"
+# license：发布前待定（GREP_PROMPT 第 8 节：不虚构授权），见 docs/ROADMAP.md M5-T2。
+publish = false
+
+[dependencies]
+# 选择依据：POSIX regex FFI 需要平台相关的类型与常量（REG_EXTENDED 等、
+# setlocale/LC_ALL），libc 是最小且经过审核的绑定来源；不用 regex crate 作
+# 主引擎（左端优先语义、无反向引用，无法满足 T09/T10 的 POSIX 最左最长）。
+libc = "0.2"
+
+[build-dependencies]
+# 仅用于编译 native/posix.c 垫片（regex_t 布局不透明，见该文件注释）。
+cc = "1"

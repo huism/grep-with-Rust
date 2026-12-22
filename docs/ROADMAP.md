@@ -1,0 +1,80 @@
+# 路线图
+
+状态流转：`TODO → DOING → VERIFY → DONE`（或 `BLOCKED`）。测试 ID 对应
+`tests/data/fixtures.json`（T01–T18）、`tests/cli.rs`、`tests/differential.rs`
+（W/C/P/M/I/E/X 用例组）与 `src/` 各模块单测。
+平台标记：L-DONE=Linux(GNU grep 3.11) 已实测；M=macOS 待实测（VERIFY）；
+DONE 仅在该任务目标平台证据齐备时授予。
+
+## M0 基线
+
+| ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M0-T1 | 核对仓库现状、参照身份、工具链与 locale 记录 | 高 | - | COMPATIBILITY 参照条目 + D1 警告 | tools/verify_fixtures.py | DONE |
+| M0-T2 | 初始化 `grep-rs`、Cargo.lock 纳入跟踪 | 高 | - | cargo build 通过、lock 未忽略 | - | DONE |
+| M0-T3 | 检查点文档体系 | 高 | - | 四文件与现状一致 | - | DONE |
+| M0-T4 | 18 夹具导入并参照复核 | 高 | M0-T1 | 参照 18/18 + 本方二进制 18/18 | tools/verify_fixtures.py | DONE |
+| M0-T5 | 最小可运行 CLI 贯穿 | 高 | M0-T2 | T01/T02 真实子进程 | tests/cli.rs | DONE |
+
+## M1 核心搜索
+
+| ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1-T1 | 参数解析全表（GNU getopt 兼容：排列、POSIXLY_CORRECT、`--`、连写、`-NUM` 简写、长选项、冲突检测、数值规则、GNU 文案含怪癖） | 高 | M0-T5 | 解析单测 + E/W/C 差分组全过 | tests/differential.rs, src/args.rs | L-DONE（D8 缩写、macOS VERIFY） |
+| M1-T2 | 记录读取（\n/NUL、末行无换行、CRLF、分块不变性、读错传播、超长记录） | 高 | M0-T5 | T14/T16 + 读取器注入测试 | src/input.rs, cli.rs | L-DONE |
+| M1-T3 | BRE 引擎（反向引用、区间、最左最长、非法表达式报错） | 高 | M0-T5 | T09/M13 | src/engine/posix.rs | L-DONE |
+| M1-T4 | ERE 引擎与 `-o` 区间语义（零宽、非重叠、前进规则） | 高 | M1-T3 | T10/T11/M12/M14/W03 | engine 单测 + 差分 | L-DONE |
+| M1-T5 | `-F` 固定串（同起始最长、NUL 原生、空模式） | 高 | M0-T5 | T03/M09 | engine/fixed.rs + 差分 | L-DONE |
+| M1-T6 | `-v`/`-x`/多模式或关系/空模式语义 | 高 | M1-T3 | T04/T05/M01/M03/M11 | 差分 | L-DONE |
+| M1-T7 | 文件输入（单/多、重复 `-`、缺失诊断、`-s`、`--label`、前缀规则、目录报错） | 高 | M1-T2 | T17/T18/I04–I09/P 组 | cli.rs + 差分 | L-DONE |
+| M1-T8 | 退出码规则 + 差分基建（参照定位、超时排空、程序名归一化、逐字节比较） | 高 | M1-T7 | 差分组 >0 用例全过；缺失参照必须失败 | tests/differential.rs | L-DONE（~120 用例） |
+
+## M2 输出与控制
+
+| ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M2-T1 | `-n` 行号（含上下文 '-' 分隔规则） | 高 | M1-T3 | T12/T13/C20 | 差分+format 单测 | L-DONE |
+| M2-T2 | `-c` 计数（零计数、`-v`、多文件、`-Z`、`-lc` 差异登记） | 高 | M1-T3 | T07/P07/I16 | 差分 | L-DONE（`-lc` macOS 差异待 M 测） |
+| M2-T3 | `-q`（首中即退、错误交互） | 高 | M1-T7 | T08/T18/I06/I07 | 差分 | L-DONE |
+| M2-T4 | `-o`（非重叠、零宽、`-x -o` 覆盖区间、多模式同分） | 高 | M1-T4 | T10–T12/M02/M09/M14 | 差分 | L-DONE |
+| M2-T5 | `-b`（绝对偏移规则、每输入重置、上下文行偏移） | 中 | M2-T4 | T12/P15/P16/C20 | 差分 | L-DONE |
+| M2-T6 | `-H/-h/--label/-T/-Z` 前缀与分隔符全规则 | 中 | M1-T7 | P02–P13 组 | 差分+format 单测 | L-DONE（-T 上下文行组合由探测+实现一致性覆盖，边界待模糊测试复核） |
+| M2-T7 | 上下文（组分隔/合并/间隙、`-v`/`-o`/`-m` 交互、文件边界、数字溢出防护） | 高 | M2-T1 | T13/C01–C20 + context 单测 | 差分+单测 | L-DONE |
+| M2-T8 | `-m`（按输入计、`-m0` 短路、上下文窗口交互、非法值） | 中 | M1-T2 | T15/C09–C12/I12/I13/E07/E12 | 差分 | L-DONE |
+| M2-T9 | `-l/-L`（早停、零中发名、`-Z`、混合文件） | 中 | M1-T7 | P05/P06/I13 | 差分 | L-DONE |
+| M2-T10 | `-w`（边界搜索语义）DONE；`-i`：正则路径 REG_ICASE 一致，固定串 ASCII 折叠（Unicode 折叠→M4-T2） | 中 | M1-T3 | W01–W06/M08 | 差分+单测 | L-DONE(-w) / L-DONE(ASCII -i)，UTF-8 -F 折叠 TODO |
+| M2-T11 | 输出缓冲、EPIPE/SIGPIPE 对齐（D11）、`--line-buffered` 效果 | 中 | M2-T1 | 关闭读端管道差分 | 差分（待补） | TODO（当前写错误统一 rc2，与 GNU 141 差异登记 D11） |
+| M2-T12 | 颜色（TTY 检测、GREP_COLORS、`--color` 效果与非法值全复现） | 低 | M2-T6 | 伪终端差分 | 差分（待补） | TODO（解析已就位，效果未实现） |
+
+## M3 平台与文件系统
+
+| ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M3-T1 | `-r/-R` 递归、`-d/-D`、`--include/--exclude/--exclude-from/--exclude-dir`（含对普通操作数的过滤语义——GNU 实测 --include 作用于操作数） | 高 | M1-T7 | 遍历差分 | 差分（待补） | TODO（当前明确报错 X01–X04） |
+| M3-T2 | 符号链接（显式 vs 遍历、`-r`/`-R` 差异）、环、断链、FIFO、设备、权限（非特权身份验证） | 高 | M3-T1 | 隔离临时目录用例 | cli/差分（待补） | TODO |
+| M3-T3 | 二进制检测（启发式范围实测、消息流 stderr、`-a -I --binary-files=` 三态、与 `-c/-l/-q/-v/-o/-n` 交互——探测已登记） | 高 | M1-T2 | 差分（D12 处置） | 差分（待补） | TODO |
+| M3-T4 | `-z/--null/-Z` 平台差异（Apple `-Z`=gzip 输入语义实测） | 中 | M2-T9 | 分别断言 | 差分（M VERIFY） | TODO |
+| M3-T5 | 非 UTF-8 路径与数据字节精确化（D13 诊断名）、非法 UTF-8 夹具 | 中 | M1-T2 | 字节夹具 | cli/差分（待补） | TODO |
+| M3-T6 | Apple 平台选项探测（`-O -p -S` 等） | 低 | - | macOS 探测记录 | - | TODO (VERIFY) |
+| M3-T7 | 压缩输入：GNU 无解压则复现拒绝行为；Apple `-Z` gzip 语义 | 低 | M3-T4 | 平台分别断言 | 差分（M VERIFY） | TODO |
+
+## M4 语义补齐
+
+| ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M4-T1 | `-P` PCRE2 依赖策略（CI libpcre2-dev / 构建探测 / 动态加载三选一）+ 实现；缺失时明确报错 | 高 | M1-T4 | 不静默降级；PCRE2 10.46 差分 | 差分 | BLOCKED（D2：本机无 pcre2 头文件，需定策略） |
+| M4-T2 | locale 全组：UTF-8 字符类/区间、`-i` Unicode 折叠（固定串路径）、`-w` Unicode 词构成、`LC_COLLATE` | 中 | M2-T10 | UTF-8 locale 差分组 | 差分（待补） | TODO |
+| M4-T3 | 选项交互全表复核 + 语法边缘归一化（D4 未配对 `{`、D8 长选项缩写、`*` 在组内等） | 中 | M2-* | 手册条目逐项映射 | 差分（待补） | TODO |
+| M4-T4 | 差分扩充：重定向/伪终端/关闭读端、超长记录、属性与模糊测试（固定种子、最小失败转回归） | 中 | M1-T8 | 用例数增长、种子固定 | tests/ | 部分（基建+~120 用例已就位；模糊/属性 TODO） |
+| M4-T5 | 错误文案对齐（D9：regerror 码→GNU 文案映射；二进制消息 M3 联动） | 低 | M1-T7 | 差分 stderr 断言 | 差分 | TODO |
+
+## M5 验收
+
+| ID | 任务 | 优先级 | 依赖 | 行为/验收 | 测试 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M5-T1 | CI 矩阵（Linux x86_64/arm64 + macOS arm64/intel）、actionlint、dependabot、SHA 固定、permissions 最小化、差分任务显式运行 | 高 | M1 | PR 至少两组原生运行 | .github/workflows | TODO |
+| M5-T2 | 文档：README、man/grep-rs.1、CONTRIBUTING、SECURITY、CHANGELOG、LICENSE 待定项、帮助文本复核（D10） | 中 | M2 | 示例入冒烟测试 | - | TODO |
+| M5-T3 | 供应链：cargo audit、cargo deny、依赖审核（当前：libc、cc） | 中 | M0-T2 | 无未处置高风险 | CI | TODO |
+| M5-T4 | 性能与资源：大文件/超长记录/多模式/密集命中/上下文内存有界；release 对比 GNU | 低 | M2 | 报告平台/规模/波动 | tools/ bench（待建） | TODO |
+| M5-T5 | 恢复演练（仓库内模拟：仅凭文件定位下一项、重跑记录命令） | 中 | 全部文档 | 演练记录写入 PROGRESS | - | TODO |
+| M5-T6 | 候选构建：矩阵冒烟、按系统架构命名压缩包、校验值、依赖清单 | 低 | M5-T1 | 授权前只生成候选 | CI | TODO |

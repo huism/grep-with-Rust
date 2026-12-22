@@ -1,0 +1,337 @@
+//! POSIX regex（BRE/ERE）安全封装。FFI 边界在 `native/posix.c` 垫片：
+//! regex_t/regoff_t 布局各平台不同，Rust 侧只接触不透明指针与 i64 偏移。
+//!
+//! unsafe 面说明（GREP_PROMPT 第 6 节「Rust 与 FFI」）：
+//! - `handle`：`grs_re_new` 分配、`Drop` 释放，唯一所有权 ⇒ 恰好释放一次。
+//! - 模式：调用前拒绝内嵌 NUL（差异 D6），复制为 NUL 结尾字节串后传入；
+//!   regcomp 同步调用、不保留指针。
+//! - 匹配：始终在「记录副本 + NUL 哨兵」的 scratch 缓冲上以 REG_STARTEND
+//!   范围调用，指针在调用期间有效、范围不越界、不依赖调用方缓冲的终止性。
+//! - `Send`：grep-rs 当前单线程、句柄不跨线程；引入线程时须重新评估。
+//! - 错误码传播：regexec 的非 0/REG_NOMATCH 返回（如 REG_ESPACE）暂按
+//!   未命中处理并在此注明——M4 改进为显式错误（不得伪装成未命中）。
+
+use std::ffi::{CStr, c_void};
+use std::os::raw::{c_char, c_int};
+
+use super::Match;
+
+// edition 2024：extern 块必须显式 unsafe（FFI 调用的安全论证见模块头注释）。
+unsafe extern "C" {
+    fn grs_re_new() -> *mut c_void;
+    fn grs_re_free(re: *mut c_void);
+    fn grs_re_compile(
+        re: *mut c_void,
+        pattern: *const c_char,
+        extended: c_int,
+        icase: c_int,
+    ) -> c_int;
+    fn grs_re_exec_range(
+        re: *mut c_void,
+        buf: *const c_char,
+        buf_len: usize,
+        from: usize,
+        to: usize,
+        eflags: c_int,
+        so: *mut i64,
+        eo: *mut i64,
+    ) -> c_int;
+    fn grs_re_error(re: *mut c_void, code: c_int, buf: *mut c_char, bufsize: usize) -> usize;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    /// 模式含 NUL 字节：glibc/FreeBSD regcomp 无法表达（GNU 支持，差异 D6）。
+    NulInPattern,
+    /// regcomp 失败：POSIX 错误码 + regerror 文案（与 GNU 措辞的对齐在 M4-T5）。
+    Regcomp(c_int, String),
+    /// 垫片分配句柄失败。
+    OutOfMemory,
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::NulInPattern => {
+                write!(
+                    f,
+                    "pattern contains a NUL byte (unsupported by this engine)"
+                )
+            }
+            EngineError::Regcomp(code, msg) => {
+                write!(f, "invalid regular expression: {msg} (POSIX error {code})")
+            }
+            EngineError::OutOfMemory => write!(f, "out of memory compiling pattern"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+pub struct PosixRegex {
+    handle: *mut c_void,
+}
+
+// 安全论证见模块头注释：单线程程序，句柄不跨线程共享或访问。
+unsafe impl Send for PosixRegex {}
+
+impl std::fmt::Debug for PosixRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PosixRegex").finish_non_exhaustive()
+    }
+}
+
+impl PosixRegex {
+    /// 编译一个模式。`extended=false` 为 BRE（GNU 缺省），`true` 为 ERE（`-E`）。
+    /// `icase` 对应 `-i` 的 REG_ICASE（与 GNU 折叠语义的对照在 M2-T10 验证）。
+    pub fn new(pattern: &[u8], extended: bool, icase: bool) -> Result<Self, EngineError> {
+        if pattern.contains(&0) {
+            return Err(EngineError::NulInPattern);
+        }
+        // SAFETY: 见模块头注释。以下均在单线程、同步调用假设下成立。
+        unsafe {
+            let handle = grs_re_new();
+            if handle.is_null() {
+                return Err(EngineError::OutOfMemory);
+            }
+            let mut z: Vec<u8> = pattern.to_vec();
+            z.push(0); // NUL 终止（regcomp 读 C 字符串，不保留指针）
+            let rc = grs_re_compile(
+                handle,
+                z.as_ptr() as *const c_char,
+                c_int::from(extended),
+                c_int::from(icase),
+            );
+            if rc != 0 {
+                let msg = regerror_text(handle, rc);
+                grs_re_free(handle);
+                return Err(EngineError::Regcomp(rc, msg));
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    /// 把记录复制进 scratch 并追加 NUL 哨兵，返回 scratch 切片。
+    fn prepare<'a>(scratch: &'a mut Vec<u8>, rec: &[u8]) -> &'a [u8] {
+        scratch.clear();
+        scratch.extend_from_slice(rec);
+        scratch.push(0);
+        scratch
+    }
+
+    /// 在已准备好的 scratch 上搜索 `[from, rec_len)`（绝对偏移，REG_STARTEND）。
+    fn exec(&self, buf: &[u8], rec_len: usize, from: usize) -> Option<Match> {
+        debug_assert!(from <= rec_len && buf.len() > rec_len);
+        if from > rec_len {
+            return None;
+        }
+        let mut so: i64 = 0;
+        let mut eo: i64 = 0;
+        // SAFETY: buf 存活且长度足够；from/to 已检查；so/eo 为有效指针。
+        let rc = unsafe {
+            grs_re_exec_range(
+                self.handle,
+                buf.as_ptr() as *const c_char,
+                buf.len(),
+                from,
+                rec_len,
+                0,
+                &mut so,
+                &mut eo,
+            )
+        };
+        if rc == 0 {
+            // glibc 实测：STARTEND 返回绝对偏移且 0 <= so <= eo <= rec_len。
+            Some(Match::new(so as usize, eo as usize))
+        } else {
+            // REG_NOMATCH(1) → 未命中；其余错误码（如 REG_ESPACE）暂按未命中
+            // 处理并在模块头注明，M4 改为显式错误传播。
+            None
+        }
+    }
+
+    /// 最左（最长）匹配；多模式合并规则见 `super::Matcher::find`。
+    pub fn find_with_scratch(&self, rec: &[u8], scratch: &mut Vec<u8>) -> Option<Match> {
+        let buf = Self::prepare(scratch, rec);
+        self.exec(buf, rec.len(), 0)
+    }
+
+    /// 起始位置 ≥ `from` 的最左（最长）匹配（`-w` 边界过滤迭代用）。
+    pub fn find_from_with_scratch(
+        &self,
+        rec: &[u8],
+        scratch: &mut Vec<u8>,
+        from: usize,
+    ) -> Option<Match> {
+        let buf = Self::prepare(scratch, rec);
+        self.exec(buf, rec.len(), from)
+    }
+
+    /// `-o` 区间迭代：自左向右不重叠；零宽区间跳过输出并前进 1 字节
+    /// （GNU 实测：T11 `-o '^'` 无输出但 rc=0；`-o 'x*'` 于 `aba` 无输出）。
+    pub fn find_all_with_scratch(&self, rec: &[u8], scratch: &mut Vec<u8>) -> Vec<Match> {
+        let buf = Self::prepare(scratch, rec);
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos <= rec.len() {
+            match self.exec(buf, rec.len(), pos) {
+                None => break,
+                Some(m) if m.is_empty() => pos = m.start + 1,
+                Some(m) => {
+                    out.push(m);
+                    pos = m.end;
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Drop for PosixRegex {
+    fn drop(&mut self) {
+        // SAFETY: handle 唯一所有权，此处释放恰好一次；grs_re_free 内部 regfree。
+        unsafe { grs_re_free(self.handle) }
+    }
+}
+
+/// regerror 文案（截断到 512 字节；GNU 措辞对齐在 M4-T5）。
+fn regerror_text(handle: *mut c_void, code: c_int) -> String {
+    // SAFETY: 512 字节栈缓冲；grs_re_error 至多写入 bufsize 字节并 NUL 终止。
+    unsafe {
+        let mut buf = [0i8; 512];
+        let need = grs_re_error(handle, code, buf.as_mut_ptr(), buf.len());
+        buf[buf.len() - 1] = 0; // 防御性保证终止
+        if need == 0 {
+            return format!("POSIX regex error {code}");
+        }
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(pat: &[u8], ere: bool, subj: &[u8]) -> Option<Match> {
+        let re = PosixRegex::new(pat, ere, false).expect("compile");
+        let mut scratch = Vec::new();
+        re.find_with_scratch(subj, &mut scratch)
+    }
+
+    fn all(pat: &[u8], ere: bool, subj: &[u8]) -> Vec<Match> {
+        let re = PosixRegex::new(pat, ere, false).expect("compile");
+        let mut scratch = Vec::new();
+        re.find_all_with_scratch(subj, &mut scratch)
+    }
+
+    #[test]
+    fn backref_bre_t09() {
+        // T09: -G '^\(ab\)\1$' 于 "abab" 命中、于 "ab" 不命中
+        assert_eq!(m(br"^\(ab\)\1$", false, b"abab"), Some(Match::new(0, 4)));
+        assert_eq!(m(br"^\(ab\)\1$", false, b"ab"), None);
+    }
+
+    #[test]
+    fn backref_ere() {
+        assert_eq!(m(br"(ab)\1", true, b"abab"), Some(Match::new(0, 4)));
+        assert_eq!(m(br"(ab)\1", true, b"ab"), None);
+    }
+
+    #[test]
+    fn leftmost_longest_t10() {
+        // T10 前置：ERE 'a|ab' 在 "ab" 上取最长 "ab"（POSIX 语义，regex crate 做不到）
+        assert_eq!(m(b"a|ab", true, b"ab"), Some(Match::new(0, 2)));
+        assert_eq!(m(b"a|ab", true, b"abab"), Some(Match::new(0, 2)));
+        assert_eq!(
+            all(b"a|ab", true, b"abab"),
+            vec![Match::new(0, 2), Match::new(2, 4)]
+        );
+    }
+
+    #[test]
+    fn zero_width_t11() {
+        assert_eq!(m(b"^", false, b"abc"), Some(Match::new(0, 0)));
+        // 零宽不进入 -o 输出
+        assert!(all(b"^", false, b"abc").is_empty());
+        assert!(all(b"x*", false, b"aba").is_empty());
+    }
+
+    #[test]
+    fn empty_pattern_matches_empty_record() {
+        // T04 依赖：空模式命中空记录
+        assert_eq!(m(b"", false, b""), Some(Match::new(0, 0)));
+        assert_eq!(m(b"", false, b"a"), Some(Match::new(0, 0)));
+    }
+
+    #[test]
+    fn range_crosses_nul() {
+        // 记录含内嵌 NUL（-a/文本模式或 -z 边界）：范围匹配不受 NUL 截断
+        assert_eq!(m(b"cd", false, b"a\0cd"), Some(Match::new(2, 4)));
+    }
+
+    #[test]
+    fn dot_does_not_match_nul_glibc() {
+        // 已登记差异 D5：glibc `.` 不匹配 NUL；GNU `-a` 下 `.` 匹配 NUL。
+        // 本测试固定 glibc 现状，处置（对齐 GNU 或登记豁免）在 M3-T3/M4。
+        assert_eq!(m(b"a.b", false, b"a\0b"), None);
+    }
+
+    #[test]
+    fn intervals() {
+        assert_eq!(m(br"a\{2\}", false, b"aaa"), Some(Match::new(0, 2)));
+        assert_eq!(m(br"a\{2,3\}", false, b"a"), None);
+        assert_eq!(m(br"a\{2,3\}", false, b"aaaa"), Some(Match::new(0, 3)));
+    }
+
+    #[test]
+    fn invalid_pattern_is_error() {
+        let err = PosixRegex::new(b"[", false, false).unwrap_err();
+        assert!(matches!(err, EngineError::Regcomp(_, _)));
+    }
+
+    #[test]
+    fn nul_pattern_rejected_d6() {
+        // 差异 D6：GNU 支持模式内嵌 NUL，本引擎拒绝（明确报错而非静默截断）
+        assert_eq!(
+            PosixRegex::new(b"a\0b", false, false).unwrap_err(),
+            EngineError::NulInPattern
+        );
+    }
+
+    #[test]
+    fn dollar_semantics_without_newline_flag() {
+        // glibc 实测：无 REG_NEWLINE 时 `$` 不匹配尾随 \n 之前。
+        // 行模式记录已去 \n，与 GNU 一致；-z 记录含尾随 \n 的行为待 M3-T4 对照。
+        assert_eq!(m(b"b$", false, b"ab\n"), None);
+        assert_eq!(m(b"b$", false, b"ab"), Some(Match::new(1, 2)));
+    }
+
+    #[test]
+    fn find_all_nonoverlapping_advance() {
+        // 'ab|b' ERE 于 "xabby"：pos1 最长 "ab"[1,3)，pos3 "b"[3,4)
+        assert_eq!(
+            all(br"ab|b", true, b"xabby"),
+            vec![Match::new(1, 3), Match::new(3, 4)]
+        );
+        // 零宽后继续：'x*a' 于 "xax" → "xa"[0,2)
+        assert_eq!(all(b"x*a", false, b"xax"), vec![Match::new(0, 2)]);
+    }
+
+    #[test]
+    fn icase_flag() {
+        let re = PosixRegex::new(b"hello", false, true).unwrap();
+        let mut scratch = Vec::new();
+        assert!(re.find_with_scratch(b"say HELLO!", &mut scratch).is_some());
+        let re2 = PosixRegex::new(b"hello", false, false).unwrap();
+        assert!(re2.find_with_scratch(b"say HELLO!", &mut scratch).is_none());
+    }
+
+    #[test]
+    fn utf8_bytes_passthrough() {
+        // C locale 下按字节：é = c3 a9，模式 b"\xc3\xa9" 命中
+        assert_eq!(
+            m(b"\xc3\xa9", false, "aéb".as_bytes()),
+            Some(Match::new(1, 3))
+        );
+    }
+}
