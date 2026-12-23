@@ -1198,8 +1198,14 @@ mod tests {
 
     #[test]
     fn t04_v_empty_pattern() {
-        let (out, _, code) = grep_str(&["-v", "-e", ""], b"a\n\n");
+        // '' 命中所有记录 → -v 选中集为空 → rc1（GNU 实测）。BSD/macOS 系统
+        // regcomp 拒绝空模式（REG_EMPTY——CI macos-15-intel 实测），但 Apple
+        // grep 自身以 matchall 绕过（本地批次 Y 实测：空模式命中）→ 产品层
+        // Apple 平台合成空模式（synthetic_empty）——平台统一断言（批次 Z-远程
+        // 的 rc2 分叉被此实测取代）。
+        let (out, err, code) = grep_str(&["-v", "-e", ""], b"a\n\n");
         assert_eq!(out, b"");
+        assert_eq!(err, b"");
         assert_eq!(code, 1);
     }
 
@@ -1407,6 +1413,14 @@ mod tests {
 
     #[test]
     fn pcre_patterns_work() {
+        // 运行库可用性前提（批次 Z）：macOS runner 未预装 pcre2（Apple grep
+        // 本身无 -P——超出兼容目标的扩展）→ 打印 SKIP 跳过。
+        if let Err(crate::engine::EngineError::PcreUnavailable(msg)) =
+            crate::engine::pcre::PcreMatcher::new(b"x", false, false, false)
+        {
+            eprintln!("SKIP: pcre2 runtime unavailable: {msg}");
+            return;
+        }
         // M4-T1：-P 走 PCRE2（左端优先、单模式计数检查、pcre2 错误文案）
         let (out, _, code) = grep_str(&["-P", r"\d+"], b"abc123\n");
         assert_eq!(out, b"abc123\n");
@@ -1518,8 +1532,13 @@ mod tests {
         assert_eq!(out, b"");
         assert_eq!(code, 1); // 实测：空模式文件 → 零模式 → 不命中
         let s_nl = parse_args(&["-f", nl.to_str().unwrap()]);
-        let (out, _, code) = run_str(&s_nl, b"a\n\nb\n");
+        let (out, err, code) = run_str(&s_nl, b"a\n\nb\n");
+        // 空模式（文件只含换行 → 一个空模式）命中所有记录（GNU 实测；Apple
+        // grep 自身 matchall 绕过 REG_EMPTY——本地批次 Y 实测同向；产品层
+        // Apple 平台 synthetic_empty）——平台统一断言（批次 Z-远程分叉被
+        // 取代）。
         assert_eq!(out, b"a\n\nb\n");
+        assert!(err.is_empty(), "stderr: {err:?}");
         assert_eq!(code, 0); // 实测：只含换行 → 一个空模式 → 全命中
         let s_norm = parse_args(&["-f", norm.to_str().unwrap()]);
         let (out, _, code) = run_str(&s_norm, b"x\ny\nz\n");

@@ -76,11 +76,12 @@ impl std::fmt::Display for EngineError {
             // PCRE 文案即 GNU 输出原文（同库），不再包装前缀。
             EngineError::Pcre(msg) => write!(f, "{msg}"),
             EngineError::PcreUnavailable(msg) => {
-                // 库名随平台（Linux SONAME / macOS dylib，候选清单见
-                // engine/pcre.rs::pcre2_candidates）；此处用通用称谓。
+                // 库名随平台候选表（批次 Z-远程）——不硬编码 Linux soname；
+                // 候选清单（含 brew/MacPorts 绝对路径）见 engine/pcre.rs。
                 write!(
                     f,
-                    "-P/--perl-regexp requires PCRE2 (libpcre2-8), which could not be loaded: {msg}"
+                    "-P/--perl-regexp requires {} (PCRE2), which could not be loaded: {msg}",
+                    crate::engine::pcre::PCRE_LIB_NAMES.join(", ")
                 )
             }
         }
@@ -332,7 +333,12 @@ mod tests {
 
     #[test]
     fn empty_pattern_matches_empty_record() {
-        // T04 依赖：空模式命中空记录
+        // 空模式命中所有记录（T04 依赖；GNU 实测基线）。BSD/macOS 系统
+        // regcomp 拒绝空模式（REG_EMPTY 14 "empty (sub)expression"——CI
+        // macos-15-intel 实测），但 Apple grep 自身以 matchall 绕过（本地
+        // 批次 Y cmp_apple 实测：空模式命中，与 GNU 同向）→ 产品层在 Apple
+        // 平台合成空模式（synthetic_empty，cfg target_vendor="apple"）——
+        // 平台统一命中断言（批次 Z-远程的 REG_EMPTY 分叉断言被此实测取代）。
         assert_eq!(m(b"", false, b""), Some(Match::new(0, 0)));
         assert_eq!(m(b"", false, b"a"), Some(Match::new(0, 0)));
     }

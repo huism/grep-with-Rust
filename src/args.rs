@@ -49,9 +49,9 @@ pub enum Kind {
     Ere,
     /// `-F` 固定字符串。
     Fixed,
-    /// `-P` PCRE：dlopen 系统 PCRE2 库（M4-T1；Linux SONAME
-    /// `libpcre2-8.so.0` / macOS 候选 dylib 清单见 engine/pcre.rs）；
-    /// 缺失时明确报错，绝不静默降级。
+    /// `-P` PCRE：dlopen 平台候选 soname（Linux `libpcre2-8.so.0` / macOS
+    /// dylib 名 + 常见安装位置绝对路径，清单见 engine/pcre.rs；M4-T1/
+    /// 批次 Z-远程）；缺失时明确报错，绝不静默降级。
     Pcre,
 }
 
