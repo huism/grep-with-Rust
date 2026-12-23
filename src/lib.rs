@@ -43,7 +43,14 @@ pub fn run(
     // 与 GNU grep 一致：从环境变量初始化 locale（setlocale(LC_ALL, "")）。
     // 必须先于任何 regcomp/regexec：影响字符类、折叠与多字节语义。
     // 失败时 libc 保持 "C" locale，行为退化为字节语义（可接受）。
+    // **单元构建（cfg(test)）跳过 setlocale**：测试进程恒 C locale——套件
+    // 断言依赖此前提（args quote_locale ASCII 引号、uni「单元进程未
+    // setlocale」）；并行污染曾使 run_str 系测试按 LANG 改进程 locale，
+    // 并发文案断言随机看到 ' ' 引号（CI run #5/#6 macos-15-intel lib
+    // 失败根因——本地 16 核时序恒赢竞态、runner 时序翻转）。生产与
+    // 集成测试构建（cfg(test) 关）行为不变。
     // SAFETY: 单线程启动阶段调用；空字符串指针为静态合法指针。
+    #[cfg(not(test))]
     unsafe {
         libc::setlocale(libc::LC_ALL, c"".as_ptr());
     }
