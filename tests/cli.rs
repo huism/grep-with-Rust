@@ -27,12 +27,14 @@ fn grep(args: &[&str], stdin: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn grep-rs");
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(stdin)
-        .expect("write stdin"); // drop 后管道关闭 → 子进程读到 EOF
+    // 子进程可能在写 stdin 前已退出（usage-error 路径立即 exit）——低核数
+    // runner 上调度竞态窗口放大（CI 首跑实测：2 核下 BrokenPipe panic；
+    // 16 核本地不复现）。BrokenPipe 为预期；其他写错误仍报错（stdin 投递
+    // 错误会被输出断言捕获）。参照差分 harness 同约定（differential.rs
+    // 写线程 `let _ = write_all`）。
+    if let Err(e) = child.stdin.take().expect("piped stdin").write_all(stdin) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write stdin: {e}");
+    }
     child.wait_with_output().expect("wait for grep-rs")
 }
 

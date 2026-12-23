@@ -59,11 +59,14 @@ jobs:
         run: cargo build --locked --release
       - name: docs (rustdoc)
         run: cargo doc --locked --workspace --no-deps
-      - name: unit + CLI + doc-example tests (no differential; macOS baseline pending)
-        run: |
-          cargo test --locked --lib
-          cargo test --locked --test cli
-          cargo test --locked --test docs_examples
+      # 三套件独立命名步骤：失败时步骤名直接定位套件（CI 首跑教训：
+      # 合并步骤只知「测试失败」不知哪套件）
+      - name: unit tests (lib)
+        run: cargo test --locked --lib
+      - name: CLI integration tests
+        run: cargo test --locked --test cli
+      - name: doc-example smoke tests
+        run: cargo test --locked --test docs_examples
 
   differential:
     name: differential (GNU reference, ${{ matrix.os }})
@@ -142,4 +145,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" --version
       - name: lint workflows
-        run: "$RUNNER_TEMP/actionlint"
+        run: |
+          cd "$RUNNER_TEMP" || exit 1
+          ./actionlint
