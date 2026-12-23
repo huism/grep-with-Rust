@@ -1,6 +1,8 @@
 //! PCRE2 引擎（`-P`，M4-T1）：dlopen 运行时垫片 + 手写 extern 声明
-//! （D2 处置策略：本机无 pcre2 开发头文件、运行库 `libpcre2-8.so.0` 存在；
-//! 不引入构建期链接依赖，缺失时明确报错）。
+//! （D2 处置策略：无 pcre2 开发头文件依赖、纯运行时动态加载，缺失时
+//! 明确报错。Linux 运行库 `libpcre2-8.so.0`（参照环境实测存在）；
+//! macOS 系统不带 pcre2，按常见安装位置探测候选 dylib，见
+//! `pcre2_candidates`）。
 //!
 //! GNU grep 3.11 实测模型（探测批次：probe2/3/4 C 探针 + GNU shell 探针，
 //! 固化于 COMPATIBILITY「-P PCRE2 实测语义基线」）：
@@ -35,7 +37,13 @@ pub const UTF: u32 = 0x0008_0000;
 pub const ANCHORED: u32 = 0x8000_0000;
 pub const ENDANCHORED: u32 = 0x2000_0000;
 
-/// glibc nl_langinfo CODESET 索引（经验实测；libc 类型 nl_item = c_int）。
+/// nl_langinfo CODESET 索引（平台常量实测）：glibc 枚举值 14；macOS/BSD
+/// 为宏 `CODESET 0`（SDK `_langinfo.h` 实读；索引 14 在 macOS 是
+/// `ABDAY_1` 星期名——误用恒非 "UTF-8"，codeset.c 探针实测）。
+/// libc 类型 nl_item = c_int。
+#[cfg(target_vendor = "apple")]
+const NL_CODESET: libc::nl_item = 0;
+#[cfg(not(target_vendor = "apple"))]
 const NL_CODESET: libc::nl_item = 14;
 
 type CompileFn =
@@ -88,19 +96,55 @@ fn dlsym_checked(handle: *mut c_void, name: &str) -> Result<*mut c_void, String>
     Ok(p)
 }
 
+/// PCRE2 运行时库候选名（按序尝试，首个成功者胜）：
+/// - Linux：系统 SONAME `libpcre2-8.so.0`（参照环境实测存在，dlopen
+///   默认搜索路径可达；单候选保持既有错误文案）；
+/// - Apple：系统不带 pcre2；Homebrew（/opt/homebrew，Apple silicon）、
+///   本地编译（/usr/local）、MacPorts（/opt/local）为常见安装位置，
+///   而 dlopen 默认搜索路径不含这些前缀 → 需绝对路径候选。库名实测：
+///   brew pcre2 10.49 提供 `libpcre2-8.0.dylib` 与开发符号链接
+///   `libpcre2-8.dylib`（本机 /opt/homebrew/lib）。
+#[cfg(target_vendor = "apple")]
+fn pcre2_candidates() -> &'static [&'static str] {
+    &[
+        "libpcre2-8.0.dylib",
+        "/opt/homebrew/lib/libpcre2-8.0.dylib",
+        "/usr/local/lib/libpcre2-8.0.dylib",
+        "/opt/local/lib/libpcre2-8.0.dylib",
+        "libpcre2-8.dylib",
+    ]
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn pcre2_candidates() -> &'static [&'static str] {
+    &["libpcre2-8.so.0"]
+}
+
 fn init_runtime() -> Result<Rt, String> {
-    // SAFETY: dlopen 参数为静态 NUL 结尾库名；RTLD_NOW 立即解析符号。
-    let handle = unsafe { libc::dlopen(c"libpcre2-8.so.0".as_ptr(), libc::RTLD_NOW) };
-    if handle.is_null() {
+    let candidates = pcre2_candidates();
+    let mut handle = std::ptr::null_mut();
+    let mut last_err = String::new();
+    for name in candidates {
+        let c = std::ffi::CString::new(*name).map_err(|e| e.to_string())?;
+        // SAFETY: dlopen 参数为 NUL 结尾字节串；RTLD_NOW 立即解析符号。
+        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW) };
+        if !h.is_null() {
+            handle = h;
+            break;
+        }
+        // SAFETY: dlerror 返回线程局部静态字符串（可能为 null）；
+        // 非空时指向有效 NUL 结尾字符串。
         let msg = unsafe { libc::dlerror() };
-        let text = if msg.is_null() {
+        last_err = if msg.is_null() {
             "unknown".to_string()
         } else {
             unsafe { CStr::from_ptr(msg) }
                 .to_string_lossy()
                 .into_owned()
         };
-        return Err(format!("dlopen libpcre2-8.so.0: {text}"));
+    }
+    if handle.is_null() {
+        return Err(format!("dlopen {}: {last_err}", candidates.join(", ")));
     }
     macro_rules! sym {
         ($name:expr, $ty:ty) => {{
@@ -143,11 +187,14 @@ fn pcre_error_text(rt: &Rt, code: i32) -> String {
         .into_owned()
 }
 
-/// 生效 locale 是否 UTF-8（glibc codeset 实测钩子；setlocale 已由 lib.rs
-/// 入口完成）。非 glibc 平台回退 false（字节模式，登记）。
+/// 生效 locale 是否 UTF-8（codeset 实测钩子；setlocale 已由 lib.rs
+/// 入口完成）。glibc/macOS 实测：UTF-8 locale 下 CODESET 均返回
+/// "UTF-8"（macOS C locale 为 "US-ASCII"，与 glibc "ANSI_X3.4-1968"
+/// 同判非 UTF-8）；其余平台/异常回退 false（字节模式，登记）。
 pub fn locale_is_utf8() -> bool {
     // SAFETY: nl_langinfo 返回指向静态/线程局部文案的指针（可能为 null）；
-    // 索引 14（CODESET）经逐进程探测验证（越界索引会段错误，故不扫描）。
+    // 索引为平台 CODESET 常量（glibc 14 / macOS 0，均经探针验证在界内，
+    // 不扫描任意索引——越界索引行为平台未定义）。
     let s = unsafe { libc::nl_langinfo(NL_CODESET) };
     if s.is_null() {
         return false;

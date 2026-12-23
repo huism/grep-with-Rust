@@ -2,17 +2,19 @@
 
 grep 的 Rust 重写（学习项目，私有仓库）。二进制名 `grep-rs`。
 Linux 行为对齐目标：GNU grep 3.11（参照 `/usr/bin/grep`）；
-macOS 目标：Apple `/usr/bin/grep`（**待实测**——代码可移植，行为未在本机验证）。
+macOS 目标：Apple `/usr/bin/grep`（**已实测**——2026-12-22 本机对照：
+18 夹具与 23 对齐点一致；平台分歧登记 D17）。
 许可证：MIT（见 [LICENSE](LICENSE)）。
 
 ## 支持范围
 
 - 平台：Linux（glibc，x86_64/arm64）为主对齐目标；macOS（Apple Silicon/Intel）
-  待实测（差异矩阵中相应条目标 VERIFY）。
+  已部分实测（2026-12-22 批次：夹具/对齐点通过，平台分歧 D17；矩阵中
+  未单独实测条目标 VERIFY）。
 - 正则后端：BRE/ERE → 平台 libc 的 POSIX `regcomp/regexec`（最左最长、
   支持反向引用）；`-F` 纯 Rust；`-P` → 运行时 dlopen 系统 `libpcre2-8`
   （缺失时明确报错，不捆绑分发）。
-- 完整状态矩阵、已知差异（D1–D16 登记）与病理边界：
+- 完整状态矩阵、已知差异（D1–D17 登记）与病理边界：
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)（版本兼容表）。
 - 进度与检查点：[docs/PROGRESS.md](docs/PROGRESS.md)；
   路线图：[docs/ROADMAP.md](docs/ROADMAP.md)。
@@ -109,7 +111,7 @@ $ grep-rs -C 1 'b' ctx.txt
 - 帮助/版本文本如实报告本项目身份，**有意不冒充 GNU 全文**（登记差异
   D10；选项行为对齐 GNU）。
 - 其余已登记差异（含病理组合与平台近似）：见
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) 差异登记表（D1–D16）。
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) 差异登记表（D1–D17）。
 
 ## 测试
 

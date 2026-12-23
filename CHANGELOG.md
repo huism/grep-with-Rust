@@ -21,7 +21,12 @@
   镜像、legacy GREP_COLOR + 弃用警告、auto 三条件判定；pty 差分 harness）。
 - **M3 平台与文件系统**：递归遍历（`-r/-R/-d/-D`、include/exclude 过滤、
   环检测）、符号链接语义、二进制检测（窗口 98304 实测）、非 UTF-8 诊断
-  名字节精确化、模式 LF 拆分。macOS 专属项（M3-T4/T6/T7）待实测。
+  名字节精确化、模式 LF 拆分。macOS 已实测（2026-12-22 批次 Y，本机
+  Apple Silicon）：Apple grep 参照基线固化（身份 BSD grep 2.6.0-FreeBSD、
+  选项矩阵、系统 regex 平台事实）、18 夹具与 23 对齐点对照一致、平台
+  分歧登记 D17（本方保持 GNU 模型）；对齐修复：垫片 REG_ENHANCED、
+  空模式合成匹配、PCRE2 dlopen 平台候选、nl_langinfo CODESET 平台
+  常量（Linux 路径零改动）。
 - **M4 语义补齐**：locale 与 Unicode（`-iF` 折叠、`-w` 词构成、编码错误
   抑制/消息分层、上下文粘滞语义）；`-P` PCRE2（dlopen 系统库）；stage-1
   错误文案对齐（glibc regerror ≡ GNU bundled 表逐码一致）与 `-f` 来源
@@ -44,12 +49,14 @@
 ### 已知差异（登记）
 
 - 帮助/版本文本如实报告本项目身份，有意不冒充 GNU 全文（D10）。
-- 完整差异登记（D1–D16）与病理边界：见
+- 完整差异登记（D1–D17）与病理边界：见
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 
 ### 待办
 
-- macOS 实测与收口（M3-T4/T6/T7 + Apple grep 基线 + man 渲染验证——
-  推送后用户在 Mac 上拉取执行）。
-- CI 首跑结果记录（已推送；结果待实测）。
+- macOS 余项收口：矩阵 VERIFY 行（UTF-8 locale 全组、遍历/SIGPIPE/
+  `-T`/color 细节等）按需实测；M3-T7 `-Z` 解压实现决策（本批仅探测
+  登记，D17）；D17 分歧追平决策待用户。man 渲染已验证（mandoc）。
+- CI：批次 Y 修复（actionlint cd 根因 + macOS 源码修复 + brew
+  pcre2 步骤）待推送后 run #4 验证；arm 两 job 失败日志待用户提供。
 - 对外发布需独立授权（当前仅候选产物）。

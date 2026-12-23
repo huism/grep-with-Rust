@@ -51,6 +51,11 @@ jobs:
         run: |
           rustc --version
           cargo --version
+      # `-P` 单测经 dlopen 加载系统 PCRE2（M4-T1 D2 策略）。macOS runner
+      # 不带 pcre2 → Homebrew 安装（Linux runner 镜像已含 libpcre2-8）。
+      - name: install PCRE2 (macOS only)
+        if: runner.os == 'macOS'
+        run: brew install pcre2
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -145,6 +150,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" --version
       - name: lint workflows
+        # 必须在仓库根运行：actionlint 自当前目录向上查找 git 项目与
+        # .github/workflows（CI 首跑教训：cd "$RUNNER_TEMP" 后运行会在
+        # 临时目录找不到项目而 rc=3 失败——run #3 根因，本地复现证实）。
         run: |
-          cd "$RUNNER_TEMP" || exit 1
-          ./actionlint
+          "$RUNNER_TEMP/actionlint"

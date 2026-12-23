@@ -44,12 +44,25 @@ void grs_re_free(grs_re *re) {
 /* 返回 0 成功；非 0 为 POSIX 错误码（REG_BADPAT 等），-1 表示空参数。
  * extended/icase 由 Rust 侧传入，REG_EXTENDED/REG_ICASE 常量取自本平台的
  * <regex.h>（各平台数值可能不同，如 REG_NOSUB glibc=8、FreeBSD=4，
- * 故不在 Rust 侧硬编码）。 */
+ * 故不在 Rust 侧硬编码）。
+ *
+ * Apple 平台额外置 REG_ENHANCED（0400）：对齐参照程序 Apple grep
+ * （BSD grep 2.6.0-FreeBSD，源码 apple-oss-distributions/text_cmds
+ * grep.c：Apple 平台 cflags 基含 REG_ENHANCED）。实测（enh 探针电池）：
+ * - ERE 反向引用 `(ab)\1` 需 ENH（否则 `\1` 为八进制转义 0x01）；
+ * - BRE 反向引用本平台原生支持（ENH 前后一致）；
+ * - 错误文案与区间上限（255）ENH 前后全表一致；
+ * - ENH 另引入惰性量词 `a{1,2}?`、`\s`、`\b` 词边界等扩展——这正是
+ *   Apple grep 自身行为（与 GNU 的分歧属平台差异，登记于
+ *   docs/COMPATIBILITY.md，非本垫片引入的偏差）。 */
 int grs_re_compile(grs_re *re, const char *pattern, int extended, int icase) {
     int cflags = 0;
     if (re == NULL || pattern == NULL) {
         return -1;
     }
+#if defined(__APPLE__) && defined(REG_ENHANCED)
+    cflags |= REG_ENHANCED;
+#endif
     if (extended) {
         cflags |= REG_EXTENDED;
     }

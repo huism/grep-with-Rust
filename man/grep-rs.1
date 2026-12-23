@@ -1,4 +1,4 @@
-.TH GREP-RS 1 2026-12-23 "grep-rs 0.1.0" "grep-rs user manual"
+.TH GREP-RS 1 2026-12-22 "grep-rs 0.1.0" "grep-rs user manual"
 .SH NAME
 grep-rs \- search files for lines matching a pattern (Rust re-implementation of grep)
 .SH SYNOPSIS
@@ -28,7 +28,8 @@ Linux (reference
 .BR /usr/bin/grep );
 Apple
 .BR /usr/bin/grep
-on macOS (unverified).
+on macOS (measured 2026-12-22: fixtures and side-by-side checks agree;
+platform differences registered as D17).
 .PP
 Backends: BRE/ERE go through the platform libc POSIX
 .BR regcomp (3)/BR
@@ -278,10 +279,10 @@ do not suppress warnings).
 .SH COMPATIBILITY
 Linux: behavior targets GNU grep 3.11. macOS: targets Apple
 .BR /usr/bin/grep
-(unverified on the development host). Registered differences, pathological
+(measured on the development host 2026-12-22). Registered differences, pathological
 combinations and platform approximations are listed in
 .BR docs/COMPATIBILITY.md
-(difficulty register D1\(enD16, status matrix, and measured-semantics
+(difficulty register D1\(enD17, status matrix, and measured-semantics
 baselines). The help/version texts intentionally differ (D10).
 .SH ENVIRONMENT
 .TP
@@ -368,5 +369,4 @@ Repository files:
 .BR CHANGELOG.md ,
 .BR THIRD-PARTY.md ,
 docs/COMPATIBILITY.md, docs/PROGRESS.md, docs/ROADMAP.md.
-Rendering of this man page is unverified on the development host
-(no man/groff tooling available there).
+Rendering verified with mandoc \-Tascii on macOS (2026-12-22).

@@ -76,9 +76,11 @@ impl std::fmt::Display for EngineError {
             // PCRE 文案即 GNU 输出原文（同库），不再包装前缀。
             EngineError::Pcre(msg) => write!(f, "{msg}"),
             EngineError::PcreUnavailable(msg) => {
+                // 库名随平台（Linux SONAME / macOS dylib，候选清单见
+                // engine/pcre.rs::pcre2_candidates）；此处用通用称谓。
                 write!(
                     f,
-                    "-P/--perl-regexp requires libpcre2-8.so.0 (PCRE2), which could not be loaded: {msg}"
+                    "-P/--perl-regexp requires PCRE2 (libpcre2-8), which could not be loaded: {msg}"
                 )
             }
         }
@@ -88,7 +90,14 @@ impl std::fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 pub struct PosixRegex {
+    /// 编译句柄；`synthetic_empty` 时为 null（不分配、不 regfree）。
     handle: *mut c_void,
+    /// 合成空模式（仅 Apple 平台置位）：系统 regcomp 恒拒空模式
+    /// （rc14 "empty (sub)expression"，enh 探针实测），而参照程序 Apple
+    /// grep 以 matchall 全局标志绕过 regcomp、空模式命中一切记录
+    /// （`-e ''` 实测 rc0 全命中）。此处合成零宽匹配对齐该语义；
+    /// glibc 接受空模式（自然零宽命中），Linux 路径不走此分支。
+    synthetic_empty: bool,
 }
 
 // 安全论证见模块头注释：单线程程序，句柄不跨线程共享或访问。
@@ -106,6 +115,16 @@ impl PosixRegex {
     pub fn new(pattern: &[u8], extended: bool, icase: bool) -> Result<Self, EngineError> {
         if pattern.contains(&0) {
             return Err(EngineError::NulInPattern);
+        }
+        // Apple 平台：系统 regcomp 恒拒空模式；参照程序 Apple grep 行为
+        // （matchall）= 空模式命中一切记录。合成零宽匹配对齐（GNU 语义
+        // 同：空模式在起始位置零宽命中，含空记录）。Linux/glibc 路径
+        // 不变（regcomp 接受空模式、自然零宽命中）。
+        if pattern.is_empty() && cfg!(target_vendor = "apple") {
+            return Ok(Self {
+                handle: std::ptr::null_mut(),
+                synthetic_empty: true,
+            });
         }
         // SAFETY: 见模块头注释。以下均在单线程、同步调用假设下成立。
         unsafe {
@@ -139,7 +158,10 @@ impl PosixRegex {
                 };
                 return Err(EngineError::Regcomp(rc, msg));
             }
-            Ok(Self { handle })
+            Ok(Self {
+                handle,
+                synthetic_empty: false,
+            })
         }
     }
 
@@ -156,6 +178,10 @@ impl PosixRegex {
         debug_assert!(from <= rec_len && buf.len() > rec_len);
         if from > rec_len {
             return None;
+        }
+        if self.synthetic_empty {
+            // 合成空模式：起始位置零宽命中（含空记录 from == rec_len）。
+            return Some(Match::new(from, from));
         }
         let mut so: i64 = 0;
         let mut eo: i64 = 0;
@@ -221,7 +247,9 @@ impl PosixRegex {
 
 impl Drop for PosixRegex {
     fn drop(&mut self) {
-        // SAFETY: handle 唯一所有权，此处释放恰好一次；grs_re_free 内部 regfree。
+        // SAFETY: handle 唯一所有权，此处释放恰好一次；grs_re_free 内部
+        // regfree。合成空模式句柄为 null——垫片 grs_re_free 对 NULL 安全
+        // （先判空再 regfree/free）。
         unsafe { grs_re_free(self.handle) }
     }
 }
@@ -301,11 +329,23 @@ mod tests {
         assert_eq!(m(b"cd", false, b"a\0cd"), Some(Match::new(2, 4)));
     }
 
+    // glibc 专属断言：`.` 不匹配 NUL 是 glibc 行为（macOS 系统 regex 相反，
+    // 见 dot_matches_nul_apple）。平台差异登记于 COMPATIBILITY D5。
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn dot_does_not_match_nul_glibc() {
         // 已登记差异 D5：glibc `.` 不匹配 NUL；GNU `-a` 下 `.` 匹配 NUL。
         // 本测试固定 glibc 现状，处置（对齐 GNU 或登记豁免）在 M3-T3/M4。
         assert_eq!(m(b"a.b", false, b"a\0b"), None);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn dot_matches_nul_apple() {
+        // macOS 实测（regc2 探针 + Apple grep 并排）：STARTEND 范围内 `.`
+        // 匹配 NUL（与 GNU `-a` 一致、与 glibc 默认相反——D5 平台差异，
+        // COMPATIBILITY 登记）。
+        assert_eq!(m(b"a.b", false, b"a\0b"), Some(Match::new(0, 3)));
     }
 
     #[test]
@@ -367,6 +407,10 @@ mod tests {
         );
     }
 
+    // GNU/glibc 文案表断言：错误文案与 glibc regerror 逐码一致（D9 基线）。
+    // macOS 系统 regex 为 BSD 文案（见 regcomp_error_bsd_text_apple），
+    // 平台差异登记于 COMPATIBILITY（Apple grep 直接透传 regerror 文案）。
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn regcomp_error_gnu_aligned_f3() {
         // D9 处置（M4-T5）：裸文案（无包装）+ F3 修正——BRE 深度 0 `\)`：
@@ -393,5 +437,32 @@ mod tests {
         assert_eq!(err.to_string(), "Trailing backslash");
         let err = PosixRegex::new(b"a{32768}", true, false).unwrap_err();
         assert_eq!(err.to_string(), "Regular expression too big");
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn regcomp_error_bsd_text_apple() {
+        // macOS 实测（enh 探针 compile-only 电池 + Apple grep 并排对照）：
+        // 系统 regerror 为 BSD 文案；参照程序 Apple grep 直接透传
+        // （`grep: {文案}` rc2，无包装）。GNU 文案表在 Apple 平台不适用
+        // （平台差异，COMPATIBILITY 登记）；F3 修正分支按消息判据、在
+        // BSD 文案下不触发（无害）。
+        let err = PosixRegex::new(br"\)", false, false).unwrap_err();
+        assert_eq!(err.to_string(), "parentheses not balanced");
+        let err = PosixRegex::new(b"(", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "parentheses not balanced");
+        let err = PosixRegex::new(b"[", false, false).unwrap_err();
+        assert_eq!(err.to_string(), "brackets ([ ]) not balanced");
+        let err = PosixRegex::new(b"a{2,1}", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "invalid repetition count(s)");
+        let err = PosixRegex::new(b"a\\", false, false).unwrap_err();
+        assert_eq!(err.to_string(), r"trailing backslash (\)");
+        let err = PosixRegex::new(b"+a", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "repetition-operator operand invalid");
+        // 重复上限 255（RE_DUP_MAX 平台差异：glibc 32767 / BSD 255）
+        let err = PosixRegex::new(b"a{255}", true, false);
+        assert!(err.is_ok());
+        let err = PosixRegex::new(b"a{256}", true, false).unwrap_err();
+        assert_eq!(err.to_string(), "maximum repetition exceeds 255");
     }
 }
