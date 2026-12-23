@@ -389,7 +389,7 @@ fn parse_inner(
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
-                let n = parse_shorthand_digits(&bytes[1..]);
+                let n = parse_shorthand_digits(&bytes[1..j]);
                 opt_c = Some(n);
                 if j < bytes.len() {
                     // 剩余字符作为短选项簇继续处理（无前置 '-'）
@@ -1692,6 +1692,7 @@ fn parse_context_arg(value: &[u8]) -> Result<u64, ParseError> {
 /// - UTF-8 locale：合法多字节序列（iswprint 可打印假设——病态控制宽字符
 ///   分叉登记）→ 原样；非法/不完整字节 → 逐字节八进制。
 /// - 单字节 locale（C/POSIX）：≥ 0x80 与控制字节一律八进制。
+///
 /// GNU 专属（Apple -d/-D 无 argmatch 引用，见 parse_dir_action_apple）。
 #[cfg(not(target_vendor = "apple"))]
 fn quote_locale(value: &[u8]) -> Vec<u8> {
