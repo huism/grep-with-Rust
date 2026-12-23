@@ -20,7 +20,7 @@
 | 编号 | 平台/范围 | 差异 | 处置 | 关联任务 |
 | --- | --- | --- | --- | --- |
 | D1 | 开发机 | PATH 默认 `grep` 为 ugrep 7.8.4 | 基线调用一律 `/usr/bin/grep` 绝对路径；工具脚本校验 GNU 身份 | M0-T1（已处置） |
-| D2 | Linux 本机 | 无 pcre2 开发头文件（运行时库存在） | **已处置**：动态加载策略落地——dlopen `libpcre2-8.so.0` + 手写 extern 声明（选项位经验识别，无头文件依赖）；加载失败明确报错（`PcreUnavailable`，参照环境恒有库、不可差分对照——登记） | 已处置（M4-T1） |
+| D2 | Linux 本机 | 无 pcre2 开发头文件（运行时库存在） | **已处置**：动态加载策略落地——dlopen 平台候选 soname（Linux `libpcre2-8.so.0`；macOS dylib 名——**批次 Z 细化**：Homebrew keg-only 不在 dyld 默认搜索路径，未找到走 PcreUnavailable）+ 手写 extern 声明（选项位经验识别，无头文件依赖）；加载失败明确报错（`PcreUnavailable`，参照环境恒有库、不可差分对照——登记；**macOS 细化（批次 Z）**：runner 未预装 pcre2、Apple grep 本身无 -P——macOS 上 -P 为超出兼容目标的扩展，单测/runner 测试库缺失时优雅 SKIP——CI macos-15-intel 实测；用户可见文案随平台候选表） | 已处置（M4-T1；批次 Z 平台细化） |
 | D3 | macOS | 全部行为未实测 | 保持 VERIFY，不标 DONE | 各任务 |
 | D4 | Linux | ERE 未配对 `{`（如 `a{2`）：GNU 视为字面量（rc 0/1），glibc regcomp 报 `Unmatched \{`（本方 rc2） | **已处置**：`engine::normalize_ere` 两阶段管线模型（GNU grep 3.11 lib/dfa.c + lib/regcomp.c + src/dfasearch.c 源码核对 + 探测矩阵）——前导有效区间 → 警告 + `()` 退化；无效/回退形态 → `\{` 字面量化；非前导 stage-1 致命形态原样保留（glibc 同核报错）；差分 B 组（B01–B90）验证。**边界登记**：前导/锚后花括号模式 `-o`/`-b` 区间在 GNU 走 stage-1 文案（丢弃 `{` 后解析余部），与本方选择语义分叉（病理组合）；见 D16 | 已处置（M4-T3） |
 | D5 | Linux | `.` 匹配 NUL：GNU `-a` 文本模式下 `.` 匹配 NUL 字节；glibc `.` 不匹配 | 暂登记（仅 `-a`/文本模式 + 含 NUL 记录 + `.` 模式交集时可见）；M3-T3 二进制实现时评估 | M3-T3/M4 |
@@ -35,6 +35,7 @@
 | D14 | Linux | `2>&1` 合并捕获时 stdout/stderr 顺序：GNU 保持处理顺序（stderr 无缓冲、诊断前刷新 stdout）；本方 BufWriter 延迟刷新（合并序=全部 stdout 后全部 stderr） | **已处置**：每条诊断写前刷新 stdout、写后立即刷新 stderr（diag/file_diag/bin_diag 统一）；差分 traversal_merged_stream_order 合并字节一致 | 已处置（M3-T1/T2 同批） |
 | D15 | Linux | UTF-8 locale 下含非法编码字节的记录：GNU 按输出模式分路径——单 token 模式（`a`/`.`/`[ab]`/`\w`）经快速路径命中（行模式抑制+消息+rc0、`-c` 计数、`-l/-L/-q` 原始选中）；`-o` 对全部模式经分段/惰性跳过产出区间（`a\|b` 于 `a\xffb` → `a`+`b` 两区间、偏移跳过非法字节）；`-c`/行模式对多 token 模式（`a\|b`/`(a)`/`a?` 等）不命中（rc1）。PCRE2-UTF 本身对非法主语恒错误（rc=-23 非法字节 / -8 截断序列——真值矩阵实测） | **已处置**（M4-T2）：旧登记「多 token 模式不命中」系早期探针夹具字节错误所致误判——复测锁定 glibc 与 GNU 在**全部形状**（单/多 token、`-o`/`-c`/行/`-v`/`-C` 上下文）矩阵一致：命中判定走正常匹配（`a\|b` 于 `a\xffb` 命中），抑制/消息层按输出路径分型——行模式抑制输出+EOF 消息、`-o` 逐区间检查（坏区间整行区间放弃、有效区间照发）、`-c` 计数不受影响、`-l/-q/-I` 无消息、`-a`/C locale 不检查。上下文粘滞语义（坏行截断 trailing、`used` 分隔符规则）同批落地。详见「locale 与 Unicode 实测语义基线」；差分 U70–U88 + context 单测（drive_bad）验证。**边界登记**：`-m`×编码组合的病态路径（limit_reached 分支未建模粘滞）；GNU 内部分路径谓词不可观测（行为级锁定） | 已处置（M4-T2） |
 | D16 | Linux | ERE 锚后段族病理边缘：(1) 未探测的链式组合——锚 ε 移除后再随操作符/花括号（`x${0}*y`）、双锚链溢出（`x$$${32768}y`）、操作符链后随花括号（`x$*{2}y`）等，stage-2 dfa.c closure 细节未逐一探测，本方按「链状态延续」规则近似；(2) `-o`/`-b` 区间在锚后段族走 GNU stage-1 文案（剥离操作符/`{` 后解析余部），与本方选择语义分叉（同 D4 前导族登记）——**细化（M4-T4 probeL7 实测）**：`$`/`^` 中段量化（`$*`/`$?`/`^*`/`^?`/`${0}`）选择语义两端一致（ε 移除），但 `-o` 在量化锚不保持于匹配位置时 GNU 发零区间（grepbuf 选择循环 prtext 恒计 n=1/outleft + print_line_middle 跳过零宽区间；机制已核 src/grep.c），本方发区间——分叉锁定为位置相关断言保持语义（非纯句法可建模）；锚保持时（`x$*` 于 "x"）双端正常；(3) GNU 大区间展开缓慢（`a{2,32767}` 树展开超差分 harness 10s 超时——两端行为手动核对一致 rc0 命中，非差异）；(4) **断言量化族（M4-T4 已处置）**：未分组 `\b`/`\B` + `*?+`/`{...}`——GNU 引擎按 locale 分叉（C=自有 DFA 树语义：`{1}`≡裸断言、`*?`≡ε；UTF-8=glibc 回退 RE_SYNTAX_EGREP：`*?+`≡required、有效区间恒死），本方原 rc2 "Invalid preceding regular expression"（glibc REG_EXTENDED 拒 `\b{op}`——ctest 双路径实测根因）；现 normalize_ere 处置：`*?+` 剥操作符、`{0}` ε 移除、其余有效区间死片段 `$0`、溢出小写 too_big、无效形态字面量化（`\b` 前缀翻转 `{}` 命运）、laststart 保持告警——对齐 GNU-UTF8 目标（C-locale 分叉登记；完整矩阵见基线节 15）；(5) **组内 es 段首操作符形状（M4-T4 fuzz 后续已处置）**——组内（depth>0）es 段首（模式首/`(`/`|`/锚/断言/被剥 es 算子后）`*?+` 链紧邻 `)`（`(^?)`/`($*)`/`(x^?)`/`(\b?)`/`(*)`/`(a|*)`/`((|*))`/`(^?)y`/`((*^?)` 等 16 形态）→ GNU stage-1（bundled regex）"Unmatched ( or \(" rc2、**无警告**（stage-1 错误抑制 stage-2）；处置 = normalize_ere es/depth/pending_rparen（剥链后 `)` 不入输出 → 未闭 `(` → 本方 glibc REG_EPAREN 同消息，regerror 表逐字节一致）；形状探针 29/29 一致（非触发：链后非 `)`——`(^?y)`/`(x*?)`/`(*|x)`/`(^{2})` 等）；(6) **多锚链模型（已处置）**——GNU postfix 操作数语义：`*`/`?` 绑定**最近未消费锚**、同锚多算子传递绑定（去重）、交错链各自绑定、仅链尾锚 ε 移除（`x$$*y` 于 "xy" rc1——首锚保留 firing、`x$**y`/`x$+*y`/`x^*^*y` rc0、`x$$$*y` rc1、`^^?y` rc0+警告）；fuzz idx=205 `Ec*[0147]*^^?` 假阳性修复（旧首锚截断模型误删全链 → chain_anchor/pending_dels/flush_anchor_dels）；探针 13/13 一致；(7) **回退触发面分叉（登记 + 生成器过滤）**——多字节 locale 且树含非 digit 命名类（GNU prednames[] 仅 `digit` single_byte_only=true；-i 重映射 upper/lower→alpha）/非 digit 区间（`[a-c]`；digit 区间经 setbit 安全）/反转 `[^…]`/括号内多字节字符（MBCSET）/反向引用 → glibc 回退；回退期 GNU 行模式 = glibc-raw 于合并串 vs 本方 normalize+REG_EXTENDED → 自有-DFA-only 退化形态分叉（en_US.utf8 实测：`A|[a-c]|{0,2}` 于 "d" GNU rc1/本方 rc0；C locale 双端一致）；非触发：枚举 `[abc]`（-i 折叠亦安全）、`[[:digit:]]`；(8) **`-o` 分支首退化区间（登记 + 生成器过滤）**——GNU `-o` 区间恒来自 stage-1 glibc-raw re_search（行选择来自 stage-2）；判别探针实测：`-b` 单独安全（双端一致）、分叉仅 `-o`（`-b -o` 同——区间携带偏移）——分支首退化区间族（`FaA||*{0,2}b`/`b0E?|{0,1}b[XYZ]?`/`f.|{0,2}{2,3}D()`：本方 `()` 退化 vs glibc raw 字面量——fuzz idx=27/195/381） | 断言量化族/多锚链模型/组内 es 段首形状已处置（M4-T4：AQ01–AQ30 + LR01–LR11 + 模糊多种子扫 4×400 全绿 + 单测 8 组）；`$`/`^` -o 零区间、回退触发面、`-o` 分支首退化区间登记（生成器过滤）；`x*{2}` 算子后区间未锁角 | M4-T3 登记 / M4-T4 复核 + fuzz 后续（链模型/es 段首形状已处置；触发面/-o 分支首登记） |
+| D17 | 平台 | 空模式编译语义：glibc regcomp 接受 `''`（编译成功且命中所有记录——GNU 对齐基线；`-e ''`/`-f` 空行/位置参数空模式路径）；**BSD/macOS regcomp 拒绝**（REG_EMPTY 14 "empty (sub)expression"——CI macos-15-intel 实测）。Apple grep 同为 BSD regcomp（同错族）——macOS 待实测（M3 平台任务） | **无产品层处置**（平台语义差异如实呈现：非 gnu 平台空模式报错 rc2——与 Apple grep 目标一致；glibc 侧维持 GNU 对齐）。测试平台分叉：runner `t04_v_empty_pattern`/`f_file_patterns`（s_nl 空模式段）+ shim `empty_pattern_matches_empty_record`（非 gnu 断言 REG_EMPTY 14） | 登记（批次 Z） | M3 macOS 实测 |
 
 ## 行为矩阵
 
@@ -225,9 +226,13 @@ traversal_* 组与 src/traverse.rs 单测）：
 
 M4-T1 实现依据（src/engine/pcre.rs；探测脚本输出存档于会话记录）：
 
-1. **依赖策略（D2 处置）**：dlopen `libpcre2-8.so.0`（RTLD_NOW）+ 手写 extern
-   声明（无头文件环境）；dlopen/dlsym 失败 → 明确报错 rc2（`PcreUnavailable`
-   文案本方自定——参照环境恒有库，该分支不可差分对照，登记）。
+1. **依赖策略（D2 处置；批次 Z 平台细化）**：dlopen 平台候选 soname（RTLD_NOW；
+   Linux `libpcre2-8.so.0`、macOS `libpcre2-8.dylib`/`libpcre2-8.0.dylib`——
+   Homebrew keg-only 不在 dyld 默认搜索路径）+ 手写 extern 声明（无头文件
+   环境）；dlopen/dlsym 失败 → 明确报错 rc2（`PcreUnavailable` 文案本方自定
+   ——参照环境恒有库，该分支不可差分对照，登记；macOS runner 未预装 pcre2、
+   Apple grep 本身无 -P——macOS 上 -P 为超出兼容目标的扩展，单测库缺失时
+   优雅 SKIP）。
 2. **左端优先**（PCRE 原生）：`-Po 'a|ab'` 于 `ab` → `a`（对照 `-Eo` → `ab`
    最左最长，P06/P06e 实测）。
 3. **单模式限制**：模式数 >1（含内联 LF 拆分、`-f` 多行展开）→

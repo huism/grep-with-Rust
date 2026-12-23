@@ -49,7 +49,8 @@ pub enum Kind {
     Ere,
     /// `-F` 固定字符串。
     Fixed,
-    /// `-P` PCRE：dlopen `libpcre2-8.so.0`（M4-T1）；缺失时明确报错，
+    /// `-P` PCRE：dlopen 平台候选 soname（Linux `libpcre2-8.so.0` / macOS
+    /// dylib 名；M4-T1/批次 Z）；缺失时明确报错，
     /// 绝不静默降级。
     Pcre,
 }

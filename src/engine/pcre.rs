@@ -1,6 +1,9 @@
 //! PCRE2 引擎（`-P`，M4-T1）：dlopen 运行时垫片 + 手写 extern 声明
-//! （D2 处置策略：本机无 pcre2 开发头文件、运行库 `libpcre2-8.so.0` 存在；
-//! 不引入构建期链接依赖，缺失时明确报错）。
+//! （D2 处置策略：无 pcre2 开发头文件，运行库按平台候选名 dlopen——
+//! Linux `libpcre2-8.so.0` / macOS dylib 名（`PCRE_LIB_NAMES`）；不引入
+//! 构建期链接依赖，缺失时明确报错（PcreUnavailable）。Apple grep 本身
+//! 无 -P，macOS 上 -P 为超出兼容目标的扩展；单测在库缺失时优雅 SKIP
+//! （CI macos-15-intel 实测 runner 未预装）。
 //!
 //! GNU grep 3.11 实测模型（探测批次：probe2/3/4 C 探针 + GNU shell 探针，
 //! 固化于 COMPATIBILITY「-P PCRE2 实测语义基线」）：
@@ -88,20 +91,43 @@ fn dlsym_checked(handle: *mut c_void, name: &str) -> Result<*mut c_void, String>
     Ok(p)
 }
 
+/// PCRE2 运行库候选名（平台 soname；批次 Z）。macOS：Homebrew pcre2 为
+/// keg-only（/opt/homebrew|/usr/local/opt/…）不在 dyld 默认搜索路径——
+/// 未找到走 PcreUnavailable（Apple grep 本身无 -P，macOS 上 -P 为超出
+/// 兼容目标的扩展；CI macos-15-intel 实测：runner 未预装 pcre2）。
+/// 用户可见文案（posix.rs Display）同随本表，不硬编码 Linux soname。
+#[cfg(target_os = "macos")]
+pub(crate) const PCRE_LIB_NAMES: &[&str] = &["libpcre2-8.dylib", "libpcre2-8.0.dylib"];
+#[cfg(not(target_os = "macos"))]
+pub(crate) const PCRE_LIB_NAMES: &[&str] = &["libpcre2-8.so.0"];
+
 fn init_runtime() -> Result<Rt, String> {
-    // SAFETY: dlopen 参数为静态 NUL 结尾库名；RTLD_NOW 立即解析符号。
-    let handle = unsafe { libc::dlopen(c"libpcre2-8.so.0".as_ptr(), libc::RTLD_NOW) };
-    if handle.is_null() {
+    let mut last_err = String::from("no candidates");
+    for name in PCRE_LIB_NAMES {
+        let c_name = std::ffi::CString::new(*name).map_err(|e| e.to_string())?;
+        // SAFETY: dlopen 参数为 NUL 结尾库名；RTLD_NOW 立即解析符号。
+        let handle = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW) };
+        if !handle.is_null() {
+            return build_rt(handle);
+        }
+        // SAFETY: dlerror 返回线程局部静态字符串（可能为 null）。
         let msg = unsafe { libc::dlerror() };
-        let text = if msg.is_null() {
+        last_err = if msg.is_null() {
             "unknown".to_string()
         } else {
+            // SAFETY: dlerror 非空时指向有效 NUL 结尾字符串。
             unsafe { CStr::from_ptr(msg) }
                 .to_string_lossy()
                 .into_owned()
         };
-        return Err(format!("dlopen libpcre2-8.so.0: {text}"));
     }
+    Err(format!(
+        "dlopen {} (all candidates failed): {last_err}",
+        PCRE_LIB_NAMES.join(", ")
+    ))
+}
+
+fn build_rt(handle: *mut c_void) -> Result<Rt, String> {
     macro_rules! sym {
         ($name:expr, $ty:ty) => {{
             let p = dlsym_checked(handle, $name)?;
@@ -295,35 +321,63 @@ impl Drop for PcreMatcher {
 mod tests {
     use super::*;
 
+    /// 运行库可用性探测：缺失（PcreUnavailable）→ 打印 SKIP、调用方跳过
+    /// （macOS runner 未预装 pcre2；Apple grep 本身无 -P——超出兼容目标
+    /// 的扩展，CI macos-15-intel 实测）。
+    fn matcher(pat: &[u8], ere: bool, anchored: bool, utf: bool) -> Option<PcreMatcher> {
+        match PcreMatcher::new(pat, ere, anchored, utf) {
+            Ok(m) => Some(m),
+            Err(EngineError::PcreUnavailable(msg)) => {
+                eprintln!("SKIP: pcre2 runtime unavailable: {msg}");
+                None
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+
     #[test]
     fn basic_leftmost_first() {
-        let m = PcreMatcher::new(b"a|ab", false, false, false).unwrap();
+        let Some(m) = matcher(b"a|ab", false, false, false) else {
+            return;
+        };
         assert_eq!(m.find_from(b"ab", 0), Some(Match::new(0, 1)));
-        let m2 = PcreMatcher::new(b"a+", false, false, false).unwrap();
+        let Some(m2) = matcher(b"a+", false, false, false) else {
+            return;
+        };
         assert_eq!(m2.find_from(b"aaa", 0), Some(Match::new(0, 3)));
     }
 
     #[test]
     fn anchored_coverage() {
-        let m = PcreMatcher::new(b"a|ab", false, true, false).unwrap();
+        let Some(m) = matcher(b"a|ab", false, true, false) else {
+            return;
+        };
         assert_eq!(m.find_from(b"ab", 0), Some(Match::new(0, 2)));
-        let m2 = PcreMatcher::new(b"a", false, true, false).unwrap();
+        let Some(m2) = matcher(b"a", false, true, false) else {
+            return;
+        };
         assert_eq!(m2.find_from(b"ab", 0), None);
     }
 
     #[test]
     fn invalid_utf8_subject_is_no_match() {
-        let m = PcreMatcher::new(b".", false, false, true).unwrap();
+        let Some(m) = matcher(b".", false, false, true) else {
+            return;
+        };
         assert_eq!(m.find_from(b"\xff\xfe", 0), None);
         assert_eq!(m.find_from("\u{e9}".as_bytes(), 0), Some(Match::new(0, 2)));
     }
 
     #[test]
     fn find_all_nonoverlapping_zero_width() {
-        let m = PcreMatcher::new(b"a", false, false, false).unwrap();
+        let Some(m) = matcher(b"a", false, false, false) else {
+            return;
+        };
         let spans = m.find_all(b"aba");
         assert_eq!(spans, vec![Match::new(0, 1), Match::new(2, 3)]);
-        let e = PcreMatcher::new(b"", false, false, false).unwrap();
+        let Some(e) = matcher(b"", false, false, false) else {
+            return;
+        };
         assert!(e.find_all(b"ab").is_empty());
         assert!(e.find_from(b"ab", 0).is_some());
     }
@@ -335,6 +389,9 @@ mod tests {
             EngineError::Pcre(text) => {
                 assert!(text.contains("parenthesis"), "text={text}");
             }
+            EngineError::PcreUnavailable(msg) => {
+                eprintln!("SKIP: pcre2 runtime unavailable: {msg}");
+            }
             other => panic!("unexpected error: {other:?}"),
         }
     }
@@ -342,7 +399,9 @@ mod tests {
     #[test]
     fn nul_in_pattern_ok() {
         // GNU -f 字节语义：模式含 NUL 可编译（长度显式传递）
-        let m = PcreMatcher::new(b"a\0b", false, false, false).unwrap();
+        let Some(m) = matcher(b"a\0b", false, false, false) else {
+            return;
+        };
         assert_eq!(m.find_from(b"a\0b", 0), Some(Match::new(0, 3)));
     }
 }

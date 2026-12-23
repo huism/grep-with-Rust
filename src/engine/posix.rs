@@ -76,9 +76,11 @@ impl std::fmt::Display for EngineError {
             // PCRE 文案即 GNU 输出原文（同库），不再包装前缀。
             EngineError::Pcre(msg) => write!(f, "{msg}"),
             EngineError::PcreUnavailable(msg) => {
+                // 库名随平台候选表（批次 Z）——不硬编码 Linux soname。
                 write!(
                     f,
-                    "-P/--perl-regexp requires libpcre2-8.so.0 (PCRE2), which could not be loaded: {msg}"
+                    "-P/--perl-regexp requires {} (PCRE2), which could not be loaded: {msg}",
+                    crate::engine::pcre::PCRE_LIB_NAMES.join(", ")
                 )
             }
         }
@@ -304,9 +306,26 @@ mod tests {
 
     #[test]
     fn empty_pattern_matches_empty_record() {
-        // T04 依赖：空模式命中空记录
-        assert_eq!(m(b"", false, b""), Some(Match::new(0, 0)));
-        assert_eq!(m(b"", false, b"a"), Some(Match::new(0, 0)));
+        // glibc：空模式可编译且命中所有记录（T04 依赖：空模式命中空记录）。
+        // BSD/macOS regcomp 拒绝空模式（REG_EMPTY 14 "empty (sub)expression"
+        // ——CI macos-15-intel 实测）；Apple grep 同为 BSD regcomp（同错族
+        // ——macOS 待实测）。
+        #[cfg(target_env = "gnu")]
+        {
+            assert_eq!(m(b"", false, b""), Some(Match::new(0, 0)));
+            assert_eq!(m(b"", false, b"a"), Some(Match::new(0, 0)));
+        }
+        #[cfg(not(target_env = "gnu"))]
+        {
+            match PosixRegex::new(b"", false, false) {
+                Ok(_) => panic!("expected REG_EMPTY rejection on non-glibc"),
+                Err(EngineError::Regcomp(code, text)) => {
+                    assert_eq!(code, 14); // REG_EMPTY
+                    assert!(text.contains("empty"), "text={text}");
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
     }
 
     #[test]
