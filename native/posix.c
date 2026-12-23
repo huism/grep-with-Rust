@@ -54,14 +54,25 @@ void grs_re_free(grs_re *re) {
  * - 错误文案与区间上限（255）ENH 前后全表一致；
  * - ENH 另引入惰性量词 `a{1,2}?`、`\s`、`\b` 词边界等扩展——这正是
  *   Apple grep 自身行为（与 GNU 的分歧属平台差异，登记于
- *   docs/COMPATIBILITY.md，非本垫片引入的偏差）。 */
+ *   docs/COMPATIBILITY.md，非本垫片引入的偏差）。
+ *
+ * Apple 平台另置 REG_NEWLINE（批次 AA-2）：参照程序基 cflags 即
+ * `REG_NOSUB | REG_NEWLINE`（grep.c:73）——REG_NOSUB 仅影响子表达式
+ * 报告、不影响匹配语义（本方恒经 STARTEND 取区间），不采；REG_NEWLINE
+ * 语义（regex(3) 手册 + probe-aa2 -z 电池实测）：`.` 与 `[^...]` 不匹配
+ * `\n`；`^`/`$` 除正常功能外还在串内 `\n` 后/前匹配空串。行模式记录已
+ * 去尾随定界符（不含 `\n`，无可观察差异）；-z 模式记录可含内嵌 `\n`
+ * ——对齐 Apple grep（Linux/glibc 路径不置，GNU 模型零改动）。 */
 int grs_re_compile(grs_re *re, const char *pattern, int extended, int icase) {
     int cflags = 0;
     if (re == NULL || pattern == NULL) {
         return -1;
     }
-#if defined(__APPLE__) && defined(REG_ENHANCED)
+#if defined(__APPLE__)
+    cflags |= REG_NEWLINE;
+# ifdef REG_ENHANCED
     cflags |= REG_ENHANCED;
+# endif
 #endif
     if (extended) {
         cflags |= REG_EXTENDED;
@@ -71,6 +82,42 @@ int grs_re_compile(grs_re *re, const char *pattern, int extended, int icase) {
     }
     return regcomp(&re->re, pattern, cflags);
 }
+
+#if defined(__APPLE__)
+/* 批次 AA-3（Apple only）：字面模式编译验证。
+ * Apple grep -F 经系统 regcomp（grep.c:744-757——macOS SDK <regex.h> 定义
+ * REG_NOSPEC=0020、REG_LITERAL=REG_NOSPEC；WITH_INTERNAL_NOSPEC 未定义 →
+ * regcomp 循环恒执行，grep.c:774-786）：cflags 基 = REG_NOSUB | REG_NEWLINE
+ * （grep.c:73）+ REG_NOSPEC（+ REG_ICASE 若 -i）。多字节 locale 非法 UTF-8
+ * 模式 → regcomp 失败 → errx(2, regerror 文案)（probe-aa3 实测："illegal
+ * byte sequence" rc2；C locale 字节恒有效 → rc0 字面匹配）。
+ * -o/-w/-x 清 REG_NOSUB（grep.c:586/625/629）只影响子表达式报告、不影响
+ * 编码有效性，验证侧不复现。返回 regcomp 错误码（0 = 有效，成功即 regfree）；
+ * 文案由 Rust 侧经 grs_re_error(NULL, code) 取（与 Apple 的 regerror 调用
+ * 同源——不硬编码）。 */
+int grs_re_fixed_check(const char *pattern, int icase) {
+    regex_t re;
+    int cflags;
+    int rc;
+    if (pattern == NULL) {
+        return -1;
+    }
+    cflags = REG_NOSUB | REG_NEWLINE;
+#if defined(REG_NOSPEC)
+    cflags |= REG_NOSPEC;
+#elif defined(REG_LITERAL)
+    cflags |= REG_LITERAL;
+#endif
+    if (icase) {
+        cflags |= REG_ICASE;
+    }
+    rc = regcomp(&re, pattern, cflags);
+    if (rc == 0) {
+        regfree(&re);
+    }
+    return rc;
+}
+#endif /* __APPLE__ */
 
 /* 在 buf 的 [from, to) 范围内搜索（REG_STARTEND）。
  * 返回 0 命中（so/eo 出参为绝对偏移）、REG_NOMATCH 未命中、-1 参数错误。 */

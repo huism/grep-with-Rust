@@ -31,6 +31,69 @@ pub use posix::{EngineError, PosixRegex};
 
 use crate::uni;
 
+/// Apple 批次 AA-3：每输入二进制文件上下文（rdar 10462853 locale 切换 +
+/// `-F` 字面模拟的共享判据）。
+///
+/// 来源：Apple grep `file.c` grep_open 尾部（L351-358）——open 时一次性
+/// 检测：首读 ≤ `MAXBUFSIZ`(32768) 内 memchr NUL → `f->binary`；不受
+/// binbehave 限制（`-a`/`-I` 也检测），仅 `-z`（fileeol='\0'）禁用。
+/// probe-aa3 实测边界：NUL@32767 → 检测、NUL@32768 → 不检测。
+///
+/// 消费方：
+/// - [`posix::PosixRegex::exec`]：`LocaleGuard` 包装每次 regexec FFI
+///   （rdar 10462853：util.c L616-636——检测为二进制 → regexec 前
+///   `setlocale(LC_ALL,"C")`、后恢复 `""`；**原始标志**，`-a` 也切）。
+/// - [`fixed::FixedMatcher`]：Apple `-F` 经系统 regcomp(REG_NOSPEC)
+///   （grep.c:744-757，macOS SDK 定义 REG_NOSPEC=0020）——UTF-8 locale
+///   编译的模式在 C locale 执行下含多字节字符者恒 NOMATCH（probe-aa3
+///   实测 'éx'/'héllo' → 0；ASCII 模式正常）。
+///
+/// 线程模型：runner 单线程按输入处理；`setlocale` 是进程全局状态变更——
+/// 测试进程（cfg(test)）**不切换**（并行测试线程会在执行中途看到 C
+/// locale，批次 Y-remote 同类污染风险；切换行为验证归 CLI 子进程测试），
+/// 单字节 locale 下守卫恒 None（C→C 恒等 → 零 setlocale 调用）。
+#[cfg(target_vendor = "apple")]
+pub(crate) mod binctx {
+    use std::cell::Cell;
+
+    thread_local! {
+        static IN_BINARY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// runner 在每输入预扫描后置位（原始检测标志，不含 binbehave 过滤）。
+    pub(crate) fn set(v: bool) {
+        IN_BINARY.with(|c| c.set(v));
+    }
+
+    /// 当前输入是否处于二进制文件上下文。
+    pub(crate) fn get() -> bool {
+        IN_BINARY.with(|c| c.get())
+    }
+
+    /// regexec locale 切换守卫（rdar 10462853）。二进制上下文未激活、
+    /// 单字节 locale（[`crate::uni::multibyte`] = false → C→C 恒等）或
+    /// 测试进程下返回 None（零 setlocale 调用）。
+    pub(crate) fn locale_guard() -> Option<LocaleGuard> {
+        if cfg!(test) || !get() || !crate::uni::multibyte() {
+            return None;
+        }
+        // SAFETY: 单线程假设（engine 模块头）；Drop 成对恢复（Apple 同
+        // 构：util.c L619 切 / L634 恢复 ""）。
+        unsafe { libc::setlocale(libc::LC_ALL, c"C".as_ptr()) };
+        Some(LocaleGuard)
+    }
+
+    /// 恢复进程 locale（`setlocale(LC_ALL, "")` = 环境变量语义）。
+    pub(crate) struct LocaleGuard;
+
+    impl Drop for LocaleGuard {
+        fn drop(&mut self) {
+            // SAFETY: 与 locale_guard 的切换成对出现（同一作用域栈展开）。
+            unsafe { libc::setlocale(libc::LC_ALL, c"".as_ptr()) };
+        }
+    }
+}
+
 /// 一个匹配区间（记录内字节偏移，半开 `[start, end)`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Match {
@@ -1040,7 +1103,23 @@ pub fn compile_collected(
         return Ok(Matcher::Empty);
     }
     match kind {
-        Kind::Fixed => Ok(Matcher::Fixed(FixedMatcher::new(patterns.to_vec(), icase))),
+        Kind::Fixed => {
+            // Apple 批次 AA-3：-F 经系统 regcomp(REG_NOSPEC)（grep.c:744-757）
+            // → 多字节 locale 非法 UTF-8 模式 → rc2 系统 regerror 文案
+            // （probe-aa3 实测 "illegal byte sequence"；-f 文件按模式序首个
+            // 非法即 rc2——check_fixed_patterns 注释）。locale 门在调用方：
+            // 单字节 locale 字节恒有效（C 探针实测 rc0）→ 验证可跳过。
+            // （仅 compile_collected 为生产入口；compile() 无生产调用者。）
+            #[cfg(target_vendor = "apple")]
+            {
+                if uni::multibyte() {
+                    if let Some((k, e)) = posix::check_fixed_patterns(patterns, icase) {
+                        return Err(vec![(k, e)]);
+                    }
+                }
+            }
+            Ok(Matcher::Fixed(FixedMatcher::new(patterns.to_vec(), icase)))
+        }
         Kind::Bre | Kind::Ere => {
             let extended = kind == Kind::Ere;
             let mut res = Vec::with_capacity(patterns.len());

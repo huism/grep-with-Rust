@@ -37,6 +37,10 @@ unsafe extern "C" {
         eo: *mut i64,
     ) -> c_int;
     fn grs_re_error(re: *mut c_void, code: c_int, buf: *mut c_char, bufsize: usize) -> usize;
+    /// 批次 AA-3（Apple only）：字面模式编译验证（native/posix.c
+    /// grs_re_fixed_check——Apple grep -F 的系统 regcomp 路径同源 cflags）。
+    #[cfg(target_vendor = "apple")]
+    fn grs_re_fixed_check(pattern: *const c_char, icase: c_int) -> c_int;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +188,14 @@ impl PosixRegex {
             // 合成空模式：起始位置零宽命中（含空记录 from == rec_len）。
             return Some(Match::new(from, from));
         }
+        // Apple 批次 AA-3（rdar 10462853，util.c L616-636）：二进制文件
+        // 上下文 → regexec 前切 C locale、后恢复 ""（原始 f->binary 标志，
+        // `-a` 也切）。守卫在单字节 locale / 测试进程恒 None（零 setlocale
+        // 调用——批次 Y-remote 并行污染教训，见 engine::binctx）。作用域
+        // 延到函数尾：其间仅 Match 构造，无 locale 敏感操作（与 Apple
+        // 「regexec 后立即恢复」等价）。
+        #[cfg(target_vendor = "apple")]
+        let _guard = super::binctx::locale_guard();
         let mut so: i64 = 0;
         let mut eo: i64 = 0;
         // SAFETY: buf 存活且长度足够；from/to 已检查；so/eo 为有效指针。
@@ -276,6 +288,33 @@ fn regerror_text(handle: *mut c_void, code: c_int) -> String {
     }
 }
 
+/// Apple 批次 AA-3：`-F` 模式编译验证（系统 regcomp 路径——cflags 细节与
+/// 依据见 native/posix.c `grs_re_fixed_check`）。按模式序验证、首个失败即
+/// 返回 `(序号, 错误)`——对齐 Apple regcomp 循环 `errx(2, …)` 时序
+/// （grep.c:774-786：`-f` 文件按序首个非法即 rc2，probe-aa3 pf_inv/pf_inv2
+/// 实测）。文案经 `regerror_text(NULL, code)` 取系统 regerror（与 Apple
+/// 同源、不硬编码；编码错误消息与 preg 内容无关——C 探针实测 NULL/有效
+/// preg 文案一致）。仅多字节 locale 有可观察差异（C locale 字节恒有效
+/// → rc0），locale 门在调用方（engine::compile_collected）。
+#[cfg(target_vendor = "apple")]
+pub(super) fn check_fixed_patterns(
+    patterns: &[Vec<u8>],
+    icase: bool,
+) -> Option<(usize, EngineError)> {
+    for (k, p) in patterns.iter().enumerate() {
+        let mut z = p.clone();
+        z.push(0); // NUL 终止；内嵌 NUL 截断语义与 Apple 的 C 字符串入参一致（D6 族）
+        // SAFETY: 单线程同步调用；z 在调用期间存活；grs_re_fixed_check
+        // 不保留 pattern 指针（regcomp 同步）。
+        let rc = unsafe { grs_re_fixed_check(z.as_ptr() as *const c_char, c_int::from(icase)) };
+        if rc != 0 {
+            let msg = regerror_text(std::ptr::null_mut(), rc);
+            return Some((k, EngineError::Regcomp(rc, msg)));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,13 +331,16 @@ mod tests {
         re.find_all_with_scratch(subj, &mut scratch)
     }
 
-    // 以下四个测试固定 glibc 实测语义/扩展（反向引用为 glibc 扩展——BSD
-    // regcomp 不支持；`.`-NUL 与 REG_STARTEND 约定为 glibc 实测）——
-    // macOS/BSD 分叉属 M3 平台待实测范围，门控避免跨平台假失败。
+    // 门控沿革：批次 X 曾按「反向引用=glibc 扩展、BSD 不支持」假设门控
+    // 四个测试——被批次 Y enh 电池证伪（macOS BRE 原生支持反向引用、ERE
+    // 加 REG_ENHANCED 即通过，Apple grep 正是如此；垫片 Apple cflags 已
+    // 启用）。按远程交接建议（a1ce67f）：backref ×2 与 range_crosses_nul
+    // 经本地（真机 macOS）实跑验证后解禁；dot_does_not_match_nul_glibc
+    // 保持门控（Apple 侧 `.`-NUL 语义相反——dot_matches_nul_apple 断言
+    // 在位）。glibc 侧行为不变（门控前这些测试即在 glibc 通过）。
     // （注：run #5/#6 macos-15-intel lib 失败的主根因是 setlocale 并行
-    // 污染——批次 Y 已修；本门控为语义正确性措施，非该失败之充分解释。）
+    // 污染——批次 Y-远程已修；门控为语义正确性措施，非该失败之充分解释。）
     #[test]
-    #[cfg(target_env = "gnu")]
     fn backref_bre_t09() {
         // T09: -G '^\(ab\)\1$' 于 "abab" 命中、于 "ab" 不命中
         assert_eq!(m(br"^\(ab\)\1$", false, b"abab"), Some(Match::new(0, 4)));
@@ -306,7 +348,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_env = "gnu")]
     fn backref_ere() {
         assert_eq!(m(br"(ab)\1", true, b"abab"), Some(Match::new(0, 4)));
         assert_eq!(m(br"(ab)\1", true, b"ab"), None);
@@ -344,7 +385,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_env = "gnu")]
     fn range_crosses_nul() {
         // 记录含内嵌 NUL（-a/文本模式或 -z 边界）：范围匹配不受 NUL 截断
         assert_eq!(m(b"cd", false, b"a\0cd"), Some(Match::new(2, 4)));
@@ -395,8 +435,35 @@ mod tests {
     fn dollar_semantics_without_newline_flag() {
         // glibc 实测：无 REG_NEWLINE 时 `$` 不匹配尾随 \n 之前。
         // 行模式记录已去 \n，与 GNU 一致；-z 记录含尾随 \n 的行为待 M3-T4 对照。
-        assert_eq!(m(b"b$", false, b"ab\n"), None);
+        // 批次 AA-2：Apple 垫片置 REG_NEWLINE（对齐 Apple grep 基 cflags，
+        // grep.c:73）——`$` 额外匹配串内 \n 之前（分叉断言见下）。
+        #[cfg(target_env = "gnu")]
+        {
+            assert_eq!(m(b"b$", false, b"ab\n"), None);
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // probe-aa2 实测（regex(3) 手册语义 + -z 电池）：REG_NEWLINE 下
+            // `$` 在串内 \n 前匹配空串 → `b$` 于 "ab\n" 命中 (1,2)。
+            assert_eq!(m(b"b$", false, b"ab\n"), Some(Match::new(1, 2)));
+        }
+        // 无 \n 记录：两平台一致（$ 在串尾）。
         assert_eq!(m(b"b$", false, b"ab"), Some(Match::new(1, 2)));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn newline_sensitive_reg_newline_apple() {
+        // 批次 AA-2：垫片 Apple 置 REG_NEWLINE（对齐参照程序基 cflags）。
+        // 语义（regex(3) 手册 + probe-aa2 -z 电池实测）：`.` 与 `[^...]`
+        // 不匹配 `\n`；`^`/`$` 除正常功能外还在串内 `\n` 后/前匹配空串。
+        // 行模式记录已去尾随 \n（无可观察差异）；-z 记录含内嵌 \n 时生效。
+        assert_eq!(m(b"a.b", false, b"a\nb"), None); // `.` 不匹配 \n
+        assert_eq!(m(b".", false, b"a\nb"), Some(Match::new(0, 1))); // 匹配 'a'
+        assert_eq!(m(b"a$", false, b"a\nb"), Some(Match::new(0, 1))); // $ 在 \n 前
+        assert_eq!(m(b"^b", false, b"a\nb"), Some(Match::new(2, 3))); // ^ 在 \n 后
+        assert_eq!(m(b"[^x]", false, b"\nx"), None); // [^...] 不匹配 \n 也不匹配 x
+        assert_eq!(m(b"^", false, b"a\nb"), Some(Match::new(0, 0))); // 串首正常功能
     }
 
     #[test]

@@ -23,6 +23,13 @@ use std::io::{Read, Result};
 /// （Apple grep）行为不同，保持 VERIFY。
 pub const WINDOW: usize = 98_304;
 
+/// Apple grep 检测窗口（批次 AA-3）：`MAXBUFSIZ = 32*1024`（file.c
+/// grep_open L351-358——open 时一次性首读 ≤32768 内 memchr NUL）。
+/// probe-aa3 实测边界：NUL@32767 → 检测（消息）；NUL@32768 → 不检测
+/// （文本处理、行发出）。与 GNU 的 [`WINDOW`] 不同值；仅 Apple 使用。
+#[cfg(target_vendor = "apple")]
+pub const APPLE_WINDOW: usize = 32_768;
+
 /// 首读回放包装：先回放窗口预扫描读到的字节，再读底层输入的其余部分。
 ///
 /// 预扫描（[`crate::runner`] 内联实现）只消费首读字节；本类型保证记录
@@ -105,5 +112,12 @@ mod tests {
     fn window_constant_is_probed_boundary() {
         // 探测登记：NUL@98303 → 二进制；NUL@98304 → 非追溯（文件实测）。
         assert_eq!(WINDOW, 98_304);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_window_constant_is_probed_boundary() {
+        // probe-aa3 登记：NUL@32767 → 检测；NUL@32768 → 不检测（文件实测）。
+        assert_eq!(APPLE_WINDOW, 32_768);
     }
 }

@@ -151,10 +151,28 @@ impl FixedMatcher {
             .all(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
     }
 
+    /// Apple 批次 AA-3 `-F` 二进制模拟：二进制文件上下文 + 多字节 locale
+    /// 下，Apple `-F` 经系统 regcomp(REG_NOSPEC)（UTF-8 编译）× rdar
+    /// 10462853 C 执行 → 含多字节字符的字面量恒 NOMATCH（probe-aa3 实测：
+    /// 'éx'/'héllo' → 0；ASCII 字面量照常字节匹配；C locale 下模式按
+    /// 字节编译执行 → 匹配——守卫含 multibyte() 门）。非法模式字节已在
+    /// 编译层 rc2（engine::compile_collected 验证），不会走到这里。
+    /// 单字节 locale / 非二进制上下文恒 false → 零行为变化。
+    #[cfg(target_vendor = "apple")]
+    fn binary_nomatch(pat: &CompiledPat) -> bool {
+        super::binctx::get() && uni::multibyte() && pat.has_non_ascii()
+    }
+
     /// 单模式最左出现位置（起始 ≥ from）。空模式 → 在 `from` 处零宽命中
     /// （随 from 前进，避免 `-w` 迭代死循环；GNU 实测 `-w ''` 永不命中，
     /// 由 boundary_ok 对零宽恒假保证）。
     fn find_in(&self, rec: &[u8], pat: &CompiledPat, from: usize) -> Option<Match> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if Self::binary_nomatch(pat) {
+                return None;
+            }
+        }
         if from > rec.len() {
             return None;
         }
@@ -245,6 +263,12 @@ impl FixedMatcher {
 
     /// 自 `from` 起的单次出现（find_all 内部用）。
     fn find_in_at(&self, rec: &[u8], pat: &CompiledPat, from: usize) -> Option<Match> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if Self::binary_nomatch(pat) {
+                return None;
+            }
+        }
         match pat {
             CompiledPat::Bytes(p) => {
                 if p.len() > rec.len() {
@@ -281,6 +305,20 @@ impl CompiledPat {
         match self {
             Self::Bytes(b) => b.is_empty(),
             Self::Chars(els) => els.is_empty(),
+        }
+    }
+
+    /// 模式是否含非 ASCII 字节/字符（Apple AA-3 `-F` 二进制模拟判据，
+    /// [`FixedMatcher::binary_nomatch`] 用）。构造期 locale 选路径不影响
+    /// 判据：Bytes 查字节 ≥0x80；Chars 查折叠集/字面量 ≥0x80。
+    #[cfg(target_vendor = "apple")]
+    fn has_non_ascii(&self) -> bool {
+        match self {
+            Self::Bytes(b) => b.iter().any(|&c| c >= 0x80),
+            Self::Chars(els) => els.iter().any(|el| match el {
+                CharEl::Fold(set) => set.iter().any(|&c| c >= 0x80),
+                CharEl::Lit(b) => *b >= 0x80,
+            }),
         }
     }
 
@@ -367,6 +405,22 @@ mod tests {
         assert!(f.is_match(b"xa\0by"));
         assert!(!f.is_match(b"xab y"));
         assert_eq!(f.find(b"xa\0by"), Some(Match::new(1, 4)));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn has_non_ascii_criteria() {
+        // Apple AA-3 判据（locale 无关：Bytes/Chars 两路径均覆盖）
+        assert!(!CompiledPat::new(b"abc", false).has_non_ascii());
+        assert!(CompiledPat::new("aéb".as_bytes(), false).has_non_ascii());
+        // icase 多字节 → Chars 折叠集含 ≥0x80（或 Bytes 路径含 ≥0x80 字节）
+        assert!(CompiledPat::new("éx".as_bytes(), true).has_non_ascii());
+        // 非法字节 → Lit ≥0x80
+        assert!(CompiledPat::new(b"\xff", true).has_non_ascii());
+        // ASCII 折叠 → Bytes 全 <0x80
+        assert!(!CompiledPat::new(b"aB", true).has_non_ascii());
+        // 空模式
+        assert!(!CompiledPat::new(b"", false).has_non_ascii());
     }
 
     #[test]

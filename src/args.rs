@@ -79,6 +79,45 @@ pub enum DirAction {
     Recurse,
 }
 
+/// Apple grep 符号链接处置（grep.c case 'p'/'S'/'O' + rdar 25930963；
+/// 批次 AA 调研 N6b——仅递归遍历可观测，man 页文档化）：
+/// - `Default`：未指定；递归选项（-r/-R/-d recurse）将其转为 `Skip`
+///   （rdar 25930963：递归默认跳过全部符号链接）；无递归时遍历不发生。
+/// - `Skip`（-p，或递归默认）：fts PHYSICAL——命令行符号链接操作数与遍历中
+///   符号链接（含断链 FTS_SLNONE）静默跳过。
+/// - `Read`（-S）：fts LOGICAL|NOSTAT——遍历跟随全部符号链接（断链 →
+///   诊断 + file_err；目录环 → 警告）。
+/// - `Explicit`（-O）：fts COMFOLLOW|PHYSICAL——命令行符号链接操作数跟随，
+///   遍历内部符号链接静默跳过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkBehave {
+    #[default]
+    Default,
+    Skip,
+    Read,
+    Explicit,
+}
+
+/// Apple grep 输入解压行为（grep.c case 'Z'/'J'/'M'/'X'/'u'/MMAP_OPT；
+/// 批次 AA 调研 E/N6a——man 页文档化 -Z/-J/-M/-X/--mmap）。Apple 平台
+/// `-Z` 为解压（gzip）而非 GNU 的 null 分隔符；`--null` 承担 null 语义。
+/// 解压实现见 AA-5（build.rs C shim + SDK tbd 链接）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileBehave {
+    #[default]
+    Stdio,
+    /// `-Z` / `--decompress`：gzip（gzread 直通语义——非 gz 原样）。
+    Gzip,
+    /// `-J` / `--bz2decompress`：bzip2（魔数错 → lseek0 全程 plain）。
+    Bzip2,
+    /// `-M` / `--lzma`：lzma（格式错 → 静默截断）。
+    Lzma,
+    /// `-X` / `--xz`：xz。
+    Xz,
+    /// `-u` / `--mmap`：mmap 读取（无可观测差异；man 页「no effect」）。
+    Mmap,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BinaryFiles {
     /// 缺省：GNU `binary`（行为实现在 M3-T3）。
@@ -126,10 +165,21 @@ pub struct Settings {
     pub line_number: bool,
     pub byte_offset: bool,
     /// `-H`=Some(true)，`-h`=Some(false)，缺省 None=自动（≥2 输入时显示）。
+    /// Apple 批次 AA（N1）：`-h` 粘滞——Some(false) 一旦置位，后续 `-H`
+    /// 不可覆盖（Apple hflag 恒胜，实测 -h -H / -H -h 均无前缀）。
     pub with_filename: Option<bool>,
+    /// Apple 批次 AA（Hflag，grep_full.c case 'r'/'R'/'d'）：递归选项强制
+    /// 显示文件名（单操作数也显示；-h 粘滞 Some(false) 仍可压制）。
+    /// GNU 侧恒 false。
+    pub force_names: bool,
     pub label: Option<Vec<u8>>,
     /// `-m`：Some(0) 为特殊短路；Some(u64::MAX) 等同无限。
     pub max_count: Option<u64>,
+    /// Apple 批次 AA（grep_full.c case 'm' + procmatches L296）：`-m` 值
+    /// ≤0 → dump 模式（全部行经 printline(sep='-') 输出、lines 恒 0、
+    /// rc 公式 → 1；`-c` 加发 "0"、`-q` 仍 dump、`-L` 加发文件名）。
+    /// GNU 侧恒 false（Some(0) 走短路 rc1）。
+    pub m_dump: bool,
     pub before: u64,
     pub after: u64,
     pub suppress_messages: bool,
@@ -143,9 +193,19 @@ pub struct Settings {
     pub directories: DirAction,
     pub devices: DirAction,
     pub recursive: Option<bool>,
+    /// Apple 批次 AA（N6b，rdar 25930963 + man 页 -p/-S/-O）：符号链接
+    /// 处置状态机。GNU 侧恒 Default（遍历跟随语义走 recursive）。
+    pub link: LinkBehave,
+    /// Apple 批次 AA（E/N6a，man 页 -Z/-J/-M/-X/--mmap）：输入解压行为。
+    /// 解压实现 AA-5；GNU 侧恒 Stdio（-Z 为 null 分隔符，见 null_separator）。
+    pub filebehave: FileBehave,
     pub includes: Vec<Vec<u8>>,
     pub excludes: Vec<Vec<u8>>,
     pub exclude_dirs: Vec<Vec<u8>>,
+    /// Apple 批次 AA（N6c，man 页文档化 --include-dir）：目录包含模式
+    /// （与 exclude_dirs 统一序列表、最后匹配胜、name+path 双查）。
+    /// GNU 侧恒空（GNU 无此选项）。
+    pub include_dirs: Vec<Vec<u8>>,
     pub exclude_from: Vec<OsString>,
     pub help: bool,
     pub version: bool,
@@ -172,8 +232,10 @@ impl Default for Settings {
             line_number: false,
             byte_offset: false,
             with_filename: None,
+            force_names: false,
             label: None,
             max_count: None,
+            m_dump: false,
             before: 0,
             after: 0,
             suppress_messages: false,
@@ -186,9 +248,12 @@ impl Default for Settings {
             directories: DirAction::Read,
             devices: DirAction::Read,
             recursive: None,
+            link: LinkBehave::default(),
+            filebehave: FileBehave::default(),
             includes: Vec::new(),
             excludes: Vec::new(),
             exclude_dirs: Vec::new(),
+            include_dirs: Vec::new(),
             exclude_from: Vec::new(),
             help: false,
             version: false,
@@ -220,6 +285,8 @@ impl ParseError {
             warnings: Vec::new(),
         }
     }
+    /// GNU 专属（Apple -d/-D 无 argmatch rc1 语义）。
+    #[cfg(not(target_vendor = "apple"))]
     fn with_code(message: impl Into<String>, usage: bool, code: i32) -> Self {
         Self {
             message: message.into(),
@@ -272,9 +339,20 @@ fn parse_inner(
     let mut matcher_letters: Vec<char> = Vec::new();
     let mut positionals: Vec<OsString> = Vec::new();
     let mut opts_done = false;
+    // Apple 批次 AA（grep_full.c L704 `lastc = c`）：记录最近处理的短选项
+    // 字符，供簇内数字累加判定（N14：j==0 或前一字符非数字 → 重置累加）。
+    let mut lastc: u8 = 0;
 
     let mut i = 0;
     while i < argv.len() {
+        // Apple 批次 AA（N15，grep_full.c case 'V' printf+exit(0) 实测）：
+        // -V/--version 即时退出——置位后停止解析（后续参数不再处理，
+        // 含错误参数；实测 -VQ → version rc0）。GNU 侧保持后置（循环后
+        // 检查 help/version）。
+        #[cfg(target_vendor = "apple")]
+        if s.version {
+            break;
+        }
         let a = &argv[i];
         let bytes = a.as_bytes();
         if opts_done {
@@ -302,13 +380,16 @@ fn parse_inner(
                 )?;
                 continue;
             }
+            // GNU 专属：前导 `-NUM` 简写（Apple 无此分支——数字进入短簇
+            // 由 case '0'-'9' 累加处理，N14；GNU 实测仅前导数字被识别）。
+            #[cfg(not(target_vendor = "apple"))]
             if bytes[1].is_ascii_digit() {
                 // `-NUM` 简写：atoi 式前导数字，剩余按短簇继续
                 let mut j = 1;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
-                let n = parse_shorthand_digits(&bytes[1..j]);
+                let n = parse_shorthand_digits(&bytes[1..]);
                 opt_c = Some(n);
                 if j < bytes.len() {
                     // 剩余字符作为短选项簇继续处理（无前置 '-'）
@@ -316,6 +397,7 @@ fn parse_inner(
                         &bytes[j..],
                         &mut s,
                         &mut matcher_letters,
+                        &mut lastc,
                         argv,
                         &mut i,
                         &mut opt_a,
@@ -332,6 +414,7 @@ fn parse_inner(
                 &bytes[1..],
                 &mut s,
                 &mut matcher_letters,
+                &mut lastc,
                 argv,
                 &mut i,
                 &mut opt_a,
@@ -376,31 +459,50 @@ fn parse_inner(
         s.files = positionals;
     }
 
-    // 匹配器冲突（实测：两个不同字母即冲突；重复同字母允许）
+    // 匹配器冲突（GNU 实测：两个不同字母即冲突；重复同字母允许）
     let mut distinct: Vec<char> = Vec::new();
     for &c in &matcher_letters {
         if !distinct.contains(&c) {
             distinct.push(c);
         }
     }
+    #[cfg(not(target_vendor = "apple"))]
     if distinct.len() >= 2 {
         return Err(ParseError::msg("conflicting matchers specified", false));
     }
-    s.kind = match distinct.first() {
+    // Apple 批次 AA（N14）：grep_full.c case 'E'/'F'/'G' 为简单赋值（无
+    // 冲突检测）——最后出现的字母胜（源码确认；GNU 侧保持冲突报错）。
+    let letter = if cfg!(target_vendor = "apple") {
+        matcher_letters.last().copied()
+    } else {
+        distinct.first().copied()
+    };
+    s.kind = match letter {
         Some('E') => Kind::Ere,
         Some('F') => Kind::Fixed,
         Some('P') => Kind::Pcre,
         _ => Kind::Bre,
     };
 
-    // 上下文数值消解（实测：-A/-B 优先于 -C，与出现顺序无关）
-    s.before = opt_b.or(opt_c).unwrap_or(0);
-    s.after = opt_a.or(opt_c).unwrap_or(0);
+    // 上下文数值消解：
+    // GNU 实测：-A/-B 优先于 -C，与出现顺序无关。
+    // Apple 批次 AA（N13，grep_full.c case 'A'/'B'/'C' 直接赋值）：
+    // -A/-B 各自置值、-C 同时置二者、后出现者覆盖先出现者（顺序敏感：
+    // 实测 -A1 -C2 → A=B=2，-C2 -A1 → B=2,A=1）。
+    let (before, after) = if cfg!(target_vendor = "apple") {
+        (opt_b.unwrap_or(0), opt_a.unwrap_or(0))
+    } else {
+        (opt_b.or(opt_c).unwrap_or(0), opt_a.or(opt_c).unwrap_or(0))
+    };
+    s.before = before;
+    s.after = after;
 
     Ok(s)
 }
 
 /// `-NUM` 简写的数字解析：atoi 式（前导数字已保证；溢出饱和）。
+/// GNU 专属（Apple 无此前导数字分支——簇内数字走 case '0'-'9' 累加，N14）。
+#[cfg(not(target_vendor = "apple"))]
 fn parse_shorthand_digits(digits: &[u8]) -> u64 {
     let mut v: u64 = 0;
     for &d in digits {
@@ -418,6 +520,7 @@ fn parse_short_cluster(
     bytes: &[u8],
     s: &mut Settings,
     matcher_letters: &mut Vec<char>,
+    lastc: &mut u8,
     argv: &[OsString],
     i: &mut usize,
     opt_a: &mut Option<u64>,
@@ -436,6 +539,13 @@ fn parse_short_cluster(
                 } else {
                     *i += 1;
                     if *i >= argv.len() {
+                        // Apple 批次 AA（L）：getopt 消息文案——无引号。
+                        #[cfg(target_vendor = "apple")]
+                        return Err(ParseError::msg(
+                            format!("option requires an argument -- {}", c as char),
+                            true,
+                        ));
+                        #[cfg(not(target_vendor = "apple"))]
                         return Err(ParseError::msg(
                             format!("option requires an argument -- '{}'", c as char),
                             true,
@@ -511,7 +621,15 @@ fn parse_short_cluster(
                 j += 1;
             }
             b'H' => {
-                s.with_filename = Some(true);
+                // Apple 批次 AA（N1）：-h 粘滞——显式 -h 后 -H 不可覆盖
+                // （Apple hflag 恒胜，实测 -h -H / -H -h 均无文件名前缀）。
+                if cfg!(target_vendor = "apple") {
+                    if s.with_filename != Some(false) {
+                        s.with_filename = Some(true);
+                    }
+                } else {
+                    s.with_filename = Some(true);
+                }
                 j += 1;
             }
             b'h' => {
@@ -535,12 +653,23 @@ fn parse_short_cluster(
                 j += 1;
             }
             b'U' => {
-                /* GNU 遗留选项：Unix 上实测无效果，接受并忽略 */
+                // Apple 批次 AA（N4）：-U 重置 binbehave 为 BINFILE_BIN
+                // （实测 -aU→二进制消息、-Ua→文本、-IU→消息，顺序 last-wins）。
+                // GNU 遗留选项：Unix 上实测无效果，接受并忽略。
+                if cfg!(target_vendor = "apple") {
+                    s.binary_files = BinaryFiles::Binary;
+                }
                 j += 1;
             }
             b'u' => {
-                /* GNU 实测：遗留选项——每次出现一条警告（-s/-q 不抑制） */
-                warnings.push(U_OPTION_OBSOLETE.to_string());
+                if cfg!(target_vendor = "apple") {
+                    // Apple 批次 AA（M）：case 'u' → FILE_MMAP（man 页
+                    // "no effect"），无警告。
+                    s.filebehave = FileBehave::Mmap;
+                } else {
+                    // GNU 实测：遗留选项——每次出现一条警告（-s/-q 不抑制）。
+                    warnings.push(U_OPTION_OBSOLETE.to_string());
+                }
                 j += 1;
             }
             b'T' => {
@@ -548,7 +677,28 @@ fn parse_short_cluster(
                 j += 1;
             }
             b'Z' => {
-                s.null_separator = true;
+                // GNU：-Z = null 分隔符；Apple 批次 AA（E）：-Z = gzip
+                // 解压（man 页 -Z，filebehave=Gzip；AA-5 接线解压实现）。
+                if cfg!(target_vendor = "apple") {
+                    s.filebehave = FileBehave::Gzip;
+                } else {
+                    s.null_separator = true;
+                }
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'J' => {
+                s.filebehave = FileBehave::Bzip2;
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'M' => {
+                s.filebehave = FileBehave::Lzma;
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'X' => {
+                s.filebehave = FileBehave::Xz;
                 j += 1;
             }
             b'r' => {
@@ -556,29 +706,109 @@ fn parse_short_cluster(
                 // 跟随标志粘滞：-r 不降级已有的 Some(true)。
                 s.recursive.get_or_insert(false);
                 s.directories = DirAction::Recurse;
+                // Apple 批次 AA（N6b/N7，rdar 25930963）：-r 置 LINK_SKIP
+                //（-p/-S/-O 未显式置位时）并强制文件名（Hflag）。
+                if cfg!(target_vendor = "apple") {
+                    if s.link == LinkBehave::Default {
+                        s.link = LinkBehave::Skip;
+                    }
+                    s.force_names = true;
+                }
                 j += 1;
             }
             b'R' => {
                 s.recursive = Some(true);
                 s.directories = DirAction::Recurse;
+                if cfg!(target_vendor = "apple") {
+                    if s.link == LinkBehave::Default {
+                        s.link = LinkBehave::Skip;
+                    }
+                    s.force_names = true;
+                }
                 j += 1;
             }
             b'V' => {
                 s.version = true;
+                // Apple 批次 AA（N15）：-V 即时退出——簇内剩余字符不再
+                // 处理（parse_inner 循环顶检查 s.version 跳出）。
+                #[cfg(target_vendor = "apple")]
+                {
+                    return Ok(());
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    j += 1;
+                }
+            }
+            #[cfg(target_vendor = "apple")]
+            b'y' => {
+                // Apple 批次 AA（I）：-y 为 -i 的静默别名（忽略大小写）。
+                s.ignore_case = true;
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'p' => {
+                // Apple 批次 AA（N6b，rdar 25930963）：-p = LINK_SKIP。
+                s.link = LinkBehave::Skip;
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'S' => {
+                // Apple 批次 AA（N6b）：-S = LINK_READ（跟随符号链接）。
+                s.link = LinkBehave::Read;
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'O' => {
+                // Apple 批次 AA（N6b）：-O = LINK_EXPLICIT（仅显式操作数）。
+                s.link = LinkBehave::Explicit;
+                j += 1;
+            }
+            #[cfg(target_vendor = "apple")]
+            b'0'..=b'9' => {
+                // Apple 批次 AA（N14，grep_full.c case '0'-'9'）：簇内上下文
+                // 数字累加——簇首字符或前一字符非数字 → 重置累加；否则溢出
+                // 检查（LLONG_MAX/10-1 → "Result too large"）后累加。
+                // Aflag=Bflag 直接赋值（顺序敏感，N13）。
+                let d = u64::from(c - b'0');
+                if j == 0 || !lastc.is_ascii_digit() {
+                    *opt_a = Some(d);
+                    *opt_b = Some(d);
+                } else {
+                    let cur = opt_a.unwrap_or(0);
+                    if cur > (i64::MAX as u64) / 10 - 1 {
+                        return Err(ParseError::msg("Result too large", false));
+                    }
+                    // cur ≤ LLONG_MAX/10-1 ⇒ cur*10+d 不溢出 u64。
+                    let v = cur * 10 + d;
+                    *opt_a = Some(v);
+                    *opt_b = Some(v);
+                }
                 j += 1;
             }
             other => {
+                // Apple 批次 AA（L）：getopt 消息文案——无引号。
+                #[cfg(target_vendor = "apple")]
+                return Err(ParseError::msg(
+                    format!("invalid option -- {}", other as char),
+                    true,
+                ));
+                #[cfg(not(target_vendor = "apple"))]
                 return Err(ParseError::msg(
                     format!("invalid option -- '{}'", other as char),
                     true,
                 ));
             }
         }
+        // Apple 批次 AA（grep_full.c L704）：逐字符更新 lastc。
+        *lastc = c;
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
+// Apple 构建：opt_c 恒不写（-C 直接置 A/B，N13）——GNU 构建必需。
+#[allow(unused_variables)]
 fn apply_short_arg(
     c: u8,
     value: &[u8],
@@ -602,11 +832,50 @@ fn apply_short_arg(
             s.pattern_sources
                 .push(PatternSource::File(OsStringExt::from_vec(path), data));
         }
+        #[cfg(target_vendor = "apple")]
+        b'm' => {
+            // Apple 批次 AA（A）：≤0 → dump 模式（m_dump）；消息文案与
+            // GNU 不同（无 "{value}: invalid..." 前缀）。
+            let (mc, dump) = parse_max_count_apple(value)?;
+            s.max_count = mc;
+            s.m_dump = dump;
+        }
+        #[cfg(not(target_vendor = "apple"))]
         b'm' => s.max_count = Some(parse_max_count(value)?),
+        #[cfg(target_vendor = "apple")]
+        b'A' => *opt_a = Some(parse_context_arg_apple(value)?),
+        #[cfg(target_vendor = "apple")]
+        b'B' => *opt_b = Some(parse_context_arg_apple(value)?),
+        #[cfg(target_vendor = "apple")]
+        b'C' => {
+            // Apple 批次 AA（N13）：-C 同时置 A/B（后覆盖先，顺序敏感）。
+            let v = parse_context_arg_apple(value)?;
+            *opt_a = Some(v);
+            *opt_b = Some(v);
+        }
+        #[cfg(not(target_vendor = "apple"))]
         b'A' => *opt_a = Some(parse_context_arg(value)?),
+        #[cfg(not(target_vendor = "apple"))]
         b'B' => *opt_b = Some(parse_context_arg(value)?),
+        #[cfg(not(target_vendor = "apple"))]
         b'C' => *opt_c = Some(parse_context_arg(value)?),
+        #[cfg(target_vendor = "apple")]
+        b'd' => {
+            let act = parse_dir_action_apple(value, "--directories")?;
+            s.directories = act;
+            // Apple 批次 AA（N7）：-d recurse 强制文件名 + LINK_SKIP（未显式置位时）。
+            if act == DirAction::Recurse {
+                if s.link == LinkBehave::Default {
+                    s.link = LinkBehave::Skip;
+                }
+                s.force_names = true;
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
         b'd' => s.directories = parse_dir_action(value, "--directories")?,
+        #[cfg(target_vendor = "apple")]
+        b'D' => s.devices = parse_device_action_apple(value)?,
+        #[cfg(not(target_vendor = "apple"))]
         b'D' => s.devices = parse_device_action(value)?,
         _ => unreachable!(),
     }
@@ -884,9 +1153,50 @@ const LONG_OPTS: &[LongOpt] = &[
         kind: ArgKind::None,
         canon: "word-regexp",
     },
+    // Apple 批次 AA（N6a/N6c/E，grep_full.c long_options 表）：Apple 独有
+    // 长选项（man 页文档化）。表尾追加——仅影响歧义列表枚举序（Apple
+    // 歧义消息不含列表，不可观测；前缀匹配行为如实保留）。
+    #[cfg(target_vendor = "apple")]
+    LongOpt {
+        name: "mmap",
+        kind: ArgKind::None,
+        canon: "mmap",
+    },
+    #[cfg(target_vendor = "apple")]
+    LongOpt {
+        name: "include-dir",
+        kind: ArgKind::Required,
+        canon: "include-dir",
+    },
+    #[cfg(target_vendor = "apple")]
+    LongOpt {
+        name: "bz2decompress",
+        kind: ArgKind::None,
+        canon: "bz2decompress",
+    },
+    #[cfg(target_vendor = "apple")]
+    LongOpt {
+        name: "lzma",
+        kind: ArgKind::None,
+        canon: "lzma",
+    },
+    #[cfg(target_vendor = "apple")]
+    LongOpt {
+        name: "xz",
+        kind: ArgKind::None,
+        canon: "xz",
+    },
+    #[cfg(target_vendor = "apple")]
+    LongOpt {
+        name: "decompress",
+        kind: ArgKind::None,
+        canon: "decompress",
+    },
 ];
 
 #[allow(clippy::too_many_arguments)]
+// Apple 构建：opt_c 恒不写（--context 早分支 + A/B 直接赋值，N5/N13）。
+#[allow(unused_variables)]
 fn parse_long(
     argv: &[OsString],
     i: usize,
@@ -924,6 +1234,14 @@ fn parse_long(
     }
     let entry: &LongOpt = match matches.len() {
         0 => {
+            // Apple 批次 AA（L，实测）：反引号前缀 + 单引号后缀，回显完整
+            // token（含 `=值`）；GNU 两侧单引号。
+            #[cfg(target_vendor = "apple")]
+            return Err(ParseError::msg(
+                format!("unrecognized option `--{token}'"),
+                true,
+            ));
+            #[cfg(not(target_vendor = "apple"))]
             return Err(ParseError::msg(
                 format!("unrecognized option '--{token}'"),
                 true,
@@ -939,24 +1257,46 @@ fn parse_long(
             if matches.iter().all(|&idx| equiv(idx)) {
                 first
             } else {
-                let mut list: Vec<String> = Vec::new();
-                for (n, &idx) in matches.iter().enumerate() {
-                    if n > 0 && equiv(idx) {
-                        continue;
-                    }
-                    list.push(format!("'--{}'", LONG_OPTS[idx].name));
-                }
+                // Apple 批次 AA（L，实测）：歧义消息仅回显选项名部分
+                //（--excl=x → "option `--excl' is ambiguous"，无
+                // possibilities 列表）。
+                #[cfg(target_vendor = "apple")]
                 return Err(ParseError::msg(
-                    format!(
-                        "option '--{token}' is ambiguous; possibilities: {}",
-                        list.join(" ")
-                    ),
+                    format!("option `--{name_str}' is ambiguous"),
                     true,
                 ));
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    let mut list: Vec<String> = Vec::new();
+                    for (n, &idx) in matches.iter().enumerate() {
+                        if n > 0 && equiv(idx) {
+                            continue;
+                        }
+                        list.push(format!("'--{}'", LONG_OPTS[idx].name));
+                    }
+                    return Err(ParseError::msg(
+                        format!(
+                            "option '--{token}' is ambiguous; possibilities: {}",
+                            list.join(" ")
+                        ),
+                        true,
+                    ));
+                }
             }
         }
     };
     let resolved = entry.name;
+
+    // Apple 批次 AA（N5，grep_full.c case 'C' optarg==NULL 实测）：
+    // --context 可选参数——无 `=值` → A=B=2，且不消费下一 argv
+    //（optional_argument 语义；--context needle 中 needle 为模式）。
+    // 置于值消费之前（表形态保持 Required 以兼容 GNU 侧语义）。
+    #[cfg(target_vendor = "apple")]
+    if resolved == "context" && attached.is_none() {
+        *opt_a = Some(2);
+        *opt_b = Some(2);
+        return Ok(i + 1);
+    }
 
     // getopt_long 语义：必需值可来自下一 argv（空格形式）——该参数被消费，
     // 不再作为位置参数处理（N04 差分发现修复）；以 '-' 开头的值也按原样
@@ -965,6 +1305,13 @@ fn parse_long(
     let value: Option<Vec<u8>> = match entry.kind {
         ArgKind::None => {
             if attached.is_some() {
+                // Apple 批次 AA（L，实测）：反引号 + 解析后全名。
+                #[cfg(target_vendor = "apple")]
+                return Err(ParseError::msg(
+                    format!("option `--{resolved}' doesn't allow an argument"),
+                    true,
+                ));
+                #[cfg(not(target_vendor = "apple"))]
                 return Err(ParseError::msg(
                     format!("option '--{resolved}' doesn't allow an argument"),
                     true,
@@ -979,6 +1326,13 @@ fn parse_long(
                     consumed = 2;
                     Some(argv[i + 1].as_bytes().to_vec())
                 } else {
+                    // Apple 批次 AA（L，实测）：反引号 + 解析后全名。
+                    #[cfg(target_vendor = "apple")]
+                    return Err(ParseError::msg(
+                        format!("option `--{resolved}' requires an argument"),
+                        true,
+                    ));
+                    #[cfg(not(target_vendor = "apple"))]
                     return Err(ParseError::msg(
                         format!("option '--{resolved}' requires an argument"),
                         true,
@@ -1027,43 +1381,170 @@ fn parse_long(
         "no-messages" => s.suppress_messages = true,
         "invert-match" => s.invert = true,
         "version" => s.version = true,
-        "help" => s.help = true,
-        "max-count" => s.max_count = Some(parse_max_count(&value.unwrap())?),
-        "before-context" => *opt_b = Some(parse_context_arg(&value.unwrap())?),
-        "after-context" => *opt_a = Some(parse_context_arg(&value.unwrap())?),
-        "context" => *opt_c = Some(parse_context_arg(&value.unwrap())?),
+        "help" => {
+            // Apple 批次 AA（N15，实测）：--help 即时 usage()（stderr +
+            // rc2；grep_full.c case HELP_OPT → default → usage()，早于后续
+            // 参数处理——实测 --help --bogus / --help -f 缺失 → 仅 usage）。
+            // GNU 侧实测后置（循环后检查，stdout 帮助 rc0）。
+            #[cfg(target_vendor = "apple")]
+            {
+                return Err(ParseError {
+                    message: String::new(),
+                    raw: None,
+                    usage: true,
+                    code: 2,
+                    warnings: Vec::new(),
+                });
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                s.help = true;
+            }
+        }
+        "max-count" => {
+            let v = value.unwrap();
+            // Apple 批次 AA（A）：≤0 → dump 模式；消息文案与 GNU 不同。
+            #[cfg(target_vendor = "apple")]
+            {
+                let (mc, dump) = parse_max_count_apple(&v)?;
+                s.max_count = mc;
+                s.m_dump = dump;
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                s.max_count = Some(parse_max_count(&v)?);
+            }
+        }
+        "before-context" => {
+            #[cfg(target_vendor = "apple")]
+            {
+                *opt_b = Some(parse_context_arg_apple(&value.unwrap())?);
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                *opt_b = Some(parse_context_arg(&value.unwrap())?);
+            }
+        }
+        "after-context" => {
+            #[cfg(target_vendor = "apple")]
+            {
+                *opt_a = Some(parse_context_arg_apple(&value.unwrap())?);
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                *opt_a = Some(parse_context_arg(&value.unwrap())?);
+            }
+        }
+        "context" => {
+            #[cfg(target_vendor = "apple")]
+            {
+                // Apple 批次 AA（N5/N13）：--context=v → A/B 直接赋值
+                //（无值形态已在早分支处理）。
+                let v = parse_context_arg_apple(&value.unwrap())?;
+                *opt_a = Some(v);
+                *opt_b = Some(v);
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                *opt_c = Some(parse_context_arg(&value.unwrap())?);
+            }
+        }
         "line-number" => s.line_number = true,
         "byte-offset" => s.byte_offset = true,
         "line-buffered" => s.line_buffered = true,
-        "with-filename" => s.with_filename = Some(true),
+        "with-filename" => {
+            // Apple 批次 AA（N1）：-h 粘滞——显式 --no-filename 后
+            // --with-filename 不可覆盖（hflag 恒胜）。
+            if cfg!(target_vendor = "apple") {
+                if s.with_filename != Some(false) {
+                    s.with_filename = Some(true);
+                }
+            } else {
+                s.with_filename = Some(true);
+            }
+        }
         "no-filename" => s.with_filename = Some(false),
         "only-matching" => s.only_matching = true,
         "quiet" | "silent" => s.quiet = true,
         "label" => s.label = Some(value.unwrap()),
         "binary-files" => {
             let v = value.unwrap();
-            s.binary_files = match v.as_slice() {
-                b"binary" => BinaryFiles::Binary,
-                b"text" => BinaryFiles::Text,
-                b"without-match" => BinaryFiles::WithoutMatch,
-                _ => return Err(ParseError::msg("unknown binary-files type", false)),
-            };
+            #[cfg(target_vendor = "apple")]
+            {
+                // Apple 批次 AA（K，grep_full.c BIN_OPT）：strcasecmp 精确
+                // 匹配（无缩写）；非法 → rc2 "unknown --binary-files option"
+                //（errx 无 usage）。
+                if v.eq_ignore_ascii_case(b"binary") {
+                    s.binary_files = BinaryFiles::Binary;
+                } else if v.eq_ignore_ascii_case(b"without-match") {
+                    s.binary_files = BinaryFiles::WithoutMatch;
+                } else if v.eq_ignore_ascii_case(b"text") {
+                    s.binary_files = BinaryFiles::Text;
+                } else {
+                    return Err(ParseError::msg("unknown --binary-files option", false));
+                }
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                s.binary_files = match v.as_slice() {
+                    b"binary" => BinaryFiles::Binary,
+                    b"text" => BinaryFiles::Text,
+                    b"without-match" => BinaryFiles::WithoutMatch,
+                    _ => return Err(ParseError::msg("unknown binary-files type", false)),
+                };
+            }
         }
         "text" => s.binary_files = BinaryFiles::Text,
         "directories" => {
-            s.directories = parse_dir_action(&value.unwrap(), "--directories")?;
+            #[cfg(target_vendor = "apple")]
+            {
+                let act = parse_dir_action_apple(&value.unwrap(), "--directories")?;
+                s.directories = act;
+                // Apple 批次 AA（N7）：-d recurse 强制文件名 + LINK_SKIP（未显式置位时）。
+                if act == DirAction::Recurse {
+                    if s.link == LinkBehave::Default {
+                        s.link = LinkBehave::Skip;
+                    }
+                    s.force_names = true;
+                }
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                s.directories = parse_dir_action(&value.unwrap(), "--directories")?;
+            }
         }
         "devices" => {
-            s.devices = parse_device_action(&value.unwrap())?;
+            #[cfg(target_vendor = "apple")]
+            {
+                s.devices = parse_device_action_apple(&value.unwrap())?;
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                s.devices = parse_device_action(&value.unwrap())?;
+            }
         }
         "recursive" => {
             // 同短选项 -r：跟随标志粘滞（H70b 实测）
             s.recursive.get_or_insert(false);
             s.directories = DirAction::Recurse;
+            // Apple 批次 AA（N6b/N7，rdar 25930963）：LINK_SKIP（未显式置位时）+ 强制文件名。
+            if cfg!(target_vendor = "apple") {
+                if s.link == LinkBehave::Default {
+                    s.link = LinkBehave::Skip;
+                }
+                s.force_names = true;
+            }
         }
         "dereference-recursive" => {
             s.recursive = Some(true);
             s.directories = DirAction::Recurse;
+            // Apple 批次 AA：GNU 超集选项——按 -R 语义施加副作用（豁免登记）。
+            if cfg!(target_vendor = "apple") {
+                if s.link == LinkBehave::Default {
+                    s.link = LinkBehave::Skip;
+                }
+                s.force_names = true;
+            }
         }
         "include" => s.includes.push(value.unwrap()),
         "exclude" => s.excludes.push(value.unwrap()),
@@ -1077,20 +1558,58 @@ fn parse_long(
         "group-separator" => s.group_sep = GroupSep::Custom(value.unwrap()),
         "no-group-separator" => s.group_sep = GroupSep::None,
         "color" | "colour" => {
-            // 实测（probeC1 C31–C39）：值大小写不敏感别名——
+            // GNU 实测（probeC1 C31–C39）：值大小写不敏感别名——
             // always/yes/force → 恒着色；never/no/none → 恒不着色；
             // auto/tty/if-tty → auto；非法 → show_help → 帮助 + rc0
             //（怪癖；解析错误仍优先——help 于循环后检查）。
+            // Apple 批次 AA（G，grep_full.c COLOR_OPT）：非法值 → rc2
+            // "unknown --color option"（errx 无 usage；别名集与 GNU 相同）。
             match attached {
-                Some(v) => match color::parse_when(v) {
-                    Some(_) => s.color_when = Some(v.to_vec()),
-                    None => s.help = true,
-                },
+                Some(v) => {
+                    if cfg!(target_vendor = "apple") {
+                        if color::parse_when(v).is_some() {
+                            s.color_when = Some(v.to_vec());
+                        } else {
+                            return Err(ParseError::msg("unknown --color option", false));
+                        }
+                    } else {
+                        match color::parse_when(v) {
+                            Some(_) => s.color_when = Some(v.to_vec()),
+                            None => s.help = true,
+                        }
+                    }
+                }
                 None => s.color_when = Some(b"auto".to_vec()),
             }
         }
-        "binary" => {}
-        "unix-byte-offsets" => warnings.push(U_OPTION_OBSOLETE.to_string()),
+        "binary" => {
+            // Apple 批次 AA（N4）：--binary 映射 'U'——重置 binbehave 为
+            // BINFILE_BIN（grep_full.c long_options）；GNU 侧实测无操作。
+            if cfg!(target_vendor = "apple") {
+                s.binary_files = BinaryFiles::Binary;
+            }
+        }
+        "unix-byte-offsets" => {
+            if cfg!(target_vendor = "apple") {
+                // Apple 批次 AA（M）：映射 'u' → FILE_MMAP（man 页 "no
+                // effect"），无警告。
+                s.filebehave = FileBehave::Mmap;
+            } else {
+                warnings.push(U_OPTION_OBSOLETE.to_string());
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        "mmap" => s.filebehave = FileBehave::Mmap,
+        #[cfg(target_vendor = "apple")]
+        "include-dir" => s.include_dirs.push(value.unwrap()),
+        #[cfg(target_vendor = "apple")]
+        "bz2decompress" => s.filebehave = FileBehave::Bzip2,
+        #[cfg(target_vendor = "apple")]
+        "lzma" => s.filebehave = FileBehave::Lzma,
+        #[cfg(target_vendor = "apple")]
+        "xz" => s.filebehave = FileBehave::Xz,
+        #[cfg(target_vendor = "apple")]
+        "decompress" => s.filebehave = FileBehave::Gzip,
         other => unreachable!("long option table entry not handled: {other}"),
     }
     Ok(i + consumed)
@@ -1098,6 +1617,8 @@ fn parse_long(
 
 /// `-m` 数值：strtoul 式。前导空白、可选符号、必需数字；尾部杂符 →
 /// `invalid max count`（不回显）；负数/溢出 → u64::MAX（无限）。
+/// GNU 专属（Apple 语义见 parse_max_count_apple）。
+#[cfg(not(target_vendor = "apple"))]
 fn parse_max_count(value: &[u8]) -> Result<u64, ParseError> {
     let mut v = value;
     while v.first() == Some(&b' ') || v.first() == Some(&b'\t') {
@@ -1124,6 +1645,8 @@ fn parse_max_count(value: &[u8]) -> Result<u64, ParseError> {
 
 /// `-A/-B/-C` 数值：前导空白可；可选 `+`；必需数字；无尾部杂符；负数非法。
 /// 错误消息回显原始参数。溢出饱和到 u64::MAX（窗口由实际数据界定）。
+/// GNU 专属（Apple 语义见 parse_context_arg_apple）。
+#[cfg(not(target_vendor = "apple"))]
 fn parse_context_arg(value: &[u8]) -> Result<u64, ParseError> {
     let err = || {
         ParseError::msg(
@@ -1169,6 +1692,8 @@ fn parse_context_arg(value: &[u8]) -> Result<u64, ParseError> {
 /// - UTF-8 locale：合法多字节序列（iswprint 可打印假设——病态控制宽字符
 ///   分叉登记）→ 原样；非法/不完整字节 → 逐字节八进制。
 /// - 单字节 locale（C/POSIX）：≥ 0x80 与控制字节一律八进制。
+/// GNU 专属（Apple -d/-D 无 argmatch 引用，见 parse_dir_action_apple）。
+#[cfg(not(target_vendor = "apple"))]
 fn quote_locale(value: &[u8]) -> Vec<u8> {
     let utf8 = crate::engine::pcre::locale_is_utf8();
     let (left, right): (&[u8], &[u8]) = if utf8 {
@@ -1234,6 +1759,7 @@ fn quote_locale(value: &[u8]) -> Vec<u8> {
 
 /// UTF-8 序列长度（自 `i`）：合法完整序列 → Some(len)；非法/不完整/
 /// 过long/SUR → None（glibc mbrtowc EILSEQ/EINVAL 路径近似：该字节八进制）。
+#[cfg(not(target_vendor = "apple"))]
 fn utf8_len(p: &[u8], i: usize) -> Option<usize> {
     let b0 = p[i];
     let n = if b0 < 0x80 {
@@ -1268,6 +1794,7 @@ fn utf8_len(p: &[u8], i: usize) -> Option<usize> {
     Some(n)
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn write_octal(out: &mut Vec<u8>, c: u8) {
     out.push(b'\\');
     out.push(b'0' + (c >> 6));
@@ -1279,6 +1806,8 @@ fn write_octal(out: &mut Vec<u8>, c: u8) {
 /// 核对 + 实测）——精确匹配优先（表序）；否则前缀匹配：唯一 → 采用；
 /// 多个 → `ambiguous argument`；零个 → `invalid argument`。消息引用风格
 /// 随 locale（`quote_locale`）；附 `Valid arguments are:` 列表；rc1 + Usage。
+/// GNU 专属（Apple 无 argmatch 缩写/引用语义，见 parse_dir_action_apple）。
+#[cfg(not(target_vendor = "apple"))]
 fn parse_dir_action(value: &[u8], opt: &str) -> Result<DirAction, ParseError> {
     const ARGS: [&[u8]; 3] = [b"read", b"recurse", b"skip"];
     let action = |i: usize| match i {
@@ -1315,11 +1844,170 @@ fn parse_dir_action(value: &[u8], opt: &str) -> Result<DirAction, ParseError> {
     ))
 }
 
+/// GNU 专属（Apple 消息文案不同，见 parse_device_action_apple）。
+#[cfg(not(target_vendor = "apple"))]
 fn parse_device_action(value: &[u8]) -> Result<DirAction, ParseError> {
     match value {
         b"read" => Ok(DirAction::Read),
         b"skip" => Ok(DirAction::Skip),
         _ => Err(ParseError::msg("unknown devices method", false)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple 批次 AA 解析助手（grep_full.c 实测语义；GNU 侧用上方对应函数）
+// ---------------------------------------------------------------------------
+
+/// Apple 批次 AA（A，grep_full.c case 'm'）：`-m` 值解析。
+/// strtoll base 10 + C 字符串语义（首个 NUL 截断）；前导 isspace 跳过；
+/// 可选符号。错误分支（C 顺序）：
+/// 1. 正溢出（ERANGE 且钳为 LLONG_MAX）→ "Result too large"；
+/// 2. 无数字（EINVAL 且 0）→ "Invalid argument"；
+/// 3. 尾部杂符（ep[0] != '\0'）→ "Invalid argument"（负溢出 LLONG_MIN
+///    不触发分支 1——落入分支 3）；
+/// 4. 值 ≤ 0 → dump 模式（None, true）："-1"/"0"/"-0"/负溢出均 dump。
+#[cfg(target_vendor = "apple")]
+fn parse_max_count_apple(value: &[u8]) -> Result<(Option<u64>, bool), ParseError> {
+    let cstr = match value.iter().position(|&b| b == 0) {
+        Some(p) => &value[..p],
+        None => value,
+    };
+    let mut v = cstr;
+    while matches!(
+        v.first(),
+        Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(&0x0b) | Some(&0x0c)
+    ) {
+        v = &v[1..];
+    }
+    let negative = v.first() == Some(&b'-');
+    if matches!(v.first(), Some(b'+') | Some(b'-')) {
+        v = &v[1..];
+    }
+    let limit: u64 = if negative {
+        1_u64 << 63
+    } else {
+        i64::MAX as u64
+    };
+    let mut mag: u64 = 0;
+    let mut overflow = false;
+    let mut i = 0;
+    while i < v.len() && v[i].is_ascii_digit() {
+        let d = u64::from(v[i] - b'0');
+        if mag > limit / 10 || (mag == limit / 10 && d > limit % 10) {
+            overflow = true;
+        }
+        if !overflow {
+            mag = mag * 10 + d;
+        }
+        i += 1;
+    }
+    // C 分支序：(ERANGE && LLONG_MAX) || (EINVAL && 0) → err(2, NULL)；
+    // 然后尾部杂符 → EINVAL err(2, NULL)。
+    if overflow && !negative {
+        return Err(ParseError::msg("Result too large", false));
+    }
+    if i == 0 {
+        return Err(ParseError::msg("Invalid argument", false));
+    }
+    if i < v.len() {
+        // 尾部杂符（C 字符串已在首个 NUL 截断——此处 v[i] 必非 NUL）。
+        return Err(ParseError::msg("Invalid argument", false));
+    }
+    if negative || mag == 0 {
+        // mlimit ≤ 0 → dump 模式（全部行原样输出，lines 恒 0）。
+        return Ok((None, true));
+    }
+    Ok((Some(mag), false))
+}
+
+/// Apple 批次 AA（N12，grep_full.c case 'A'/'B'/'C' 实测）：`-A/-B/-C` 值
+/// 解析。strtoll base 10 + C 字符串语义；前导 isspace 跳过；可选符号。
+/// 错误分支（C 顺序）：
+/// 1. 溢出（ERANGE，正负号均然）→ "Result too large"；
+/// 2. 无数字（EINVAL）→ "Invalid argument"；
+/// 3. 尾部杂符 → "Invalid argument"；
+/// 4. 负值（l < 0；"-0" 为 0 不负）→
+///    "context argument must be non-negative: Invalid argument"。
+#[cfg(target_vendor = "apple")]
+fn parse_context_arg_apple(value: &[u8]) -> Result<u64, ParseError> {
+    let cstr = match value.iter().position(|&b| b == 0) {
+        Some(p) => &value[..p],
+        None => value,
+    };
+    let mut v = cstr;
+    while matches!(
+        v.first(),
+        Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(&0x0b) | Some(&0x0c)
+    ) {
+        v = &v[1..];
+    }
+    let negative = v.first() == Some(&b'-');
+    if matches!(v.first(), Some(b'+') | Some(b'-')) {
+        v = &v[1..];
+    }
+    let limit: u64 = if negative {
+        1_u64 << 63
+    } else {
+        i64::MAX as u64
+    };
+    let mut mag: u64 = 0;
+    let mut overflow = false;
+    let mut i = 0;
+    while i < v.len() && v[i].is_ascii_digit() {
+        let d = u64::from(v[i] - b'0');
+        if mag > limit / 10 || (mag == limit / 10 && d > limit % 10) {
+            overflow = true;
+        }
+        if !overflow {
+            mag = mag * 10 + d;
+        }
+        i += 1;
+    }
+    // C 顺序：ERANGE || EINVAL → err(2, NULL)；尾部杂符 → EINVAL err；
+    // l < 0 → err(2, "context argument must be non-negative")。
+    if overflow {
+        return Err(ParseError::msg("Result too large", false));
+    }
+    if i == 0 {
+        return Err(ParseError::msg("Invalid argument", false));
+    }
+    if i < v.len() {
+        return Err(ParseError::msg("Invalid argument", false));
+    }
+    if negative && mag != 0 {
+        return Err(ParseError::msg(
+            "context argument must be non-negative: Invalid argument",
+            false,
+        ));
+    }
+    Ok(mag)
+}
+
+/// Apple 批次 AA（K，grep_full.c case 'd'）：strcasecmp 精确匹配（无缩写）；
+/// 非法 → rc2 "unknown --directories option"（errx 无 usage）。
+#[cfg(target_vendor = "apple")]
+fn parse_dir_action_apple(value: &[u8], opt: &str) -> Result<DirAction, ParseError> {
+    if value.eq_ignore_ascii_case(b"recurse") {
+        Ok(DirAction::Recurse)
+    } else if value.eq_ignore_ascii_case(b"skip") {
+        Ok(DirAction::Skip)
+    } else if value.eq_ignore_ascii_case(b"read") {
+        Ok(DirAction::Read)
+    } else {
+        Err(ParseError::msg(format!("unknown {opt} option"), false))
+    }
+}
+
+/// Apple 批次 AA（K，grep_full.c case 'D'）：仅 skip/read（无 recurse）；
+/// 非法 → rc2 "unknown --devices option"。
+#[cfg(target_vendor = "apple")]
+fn parse_device_action_apple(value: &[u8]) -> Result<DirAction, ParseError> {
+    if value.eq_ignore_ascii_case(b"skip") {
+        Ok(DirAction::Skip)
+    } else if value.eq_ignore_ascii_case(b"read") {
+        Ok(DirAction::Read)
+    } else {
+        Err(ParseError::msg("unknown --devices option", false))
     }
 }
 
@@ -1397,52 +2085,141 @@ mod tests {
 
     #[test]
     fn conflicting_matchers() {
-        assert!(p(&["-EF", "x"]).is_err());
-        assert!(p(&["-GE", "x"]).is_err());
-        assert!(p(&["-P", "-E", "x"]).is_err());
+        // GNU 实测：两个不同字母即冲突；重复同字母允许。
+        // Apple 批次 AA（N14）：grep_full.c case 'E'/'F'/'G' 为简单赋值——
+        // 最后字母胜（无冲突报错）。
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            assert!(p(&["-EF", "x"]).is_err());
+            assert!(p(&["-GE", "x"]).is_err());
+            assert!(p(&["-P", "-E", "x"]).is_err());
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            assert_eq!(p(&["-EF", "x"]).unwrap().kind, Kind::Fixed);
+            // -GE：G(BRE) 后 E(ERE) → 最后赋值胜 = Ere
+            assert_eq!(p(&["-GE", "x"]).unwrap().kind, Kind::Ere);
+            assert_eq!(p(&["-FE", "x"]).unwrap().kind, Kind::Ere);
+            // 超集豁免：-P 参与 last-wins（Apple 本体无 -P）。
+            assert_eq!(p(&["-P", "-E", "x"]).unwrap().kind, Kind::Ere);
+        }
         assert!(p(&["-E", "-E", "x"]).is_ok());
         assert!(p(&["-F", "-F", "x"]).is_ok());
     }
 
     #[test]
     fn context_precedence() {
-        // 实测：-A/-B 优先于 -C，与顺序无关
-        let s1 = p(&["-A1", "-C3", "x"]).unwrap();
-        let s2 = p(&["-C3", "-A1", "x"]).unwrap();
-        assert_eq!((s1.before, s1.after), (3, 1));
-        assert_eq!((s2.before, s2.after), (3, 1));
+        // GNU 实测：-A/-B 优先于 -C，与顺序无关。
+        // Apple 批次 AA（N13）：顺序敏感直接赋值——-A1 -C3 → A=B=3；
+        // -C3 -A1 → B=3,A=1（后出现者覆盖）。
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let s1 = p(&["-A1", "-C3", "x"]).unwrap();
+            let s2 = p(&["-C3", "-A1", "x"]).unwrap();
+            assert_eq!((s1.before, s1.after), (3, 1));
+            assert_eq!((s2.before, s2.after), (3, 1));
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            let s1 = p(&["-A1", "-C3", "x"]).unwrap();
+            let s2 = p(&["-C3", "-A1", "x"]).unwrap();
+            assert_eq!((s1.before, s1.after), (3, 3));
+            assert_eq!((s2.before, s2.after), (3, 1));
+        }
     }
 
     #[test]
     fn max_count_parsing() {
-        assert_eq!(p(&["-m1", "x"]).unwrap().max_count, Some(1));
-        assert_eq!(p(&["-m0", "x"]).unwrap().max_count, Some(0));
-        assert_eq!(p(&["-m", "+2", "x"]).unwrap().max_count, Some(2));
-        assert_eq!(p(&["-m", "-1", "x"]).unwrap().max_count, Some(u64::MAX));
-        assert_eq!(p(&["-m", " 1", "x"]).unwrap().max_count, Some(1));
-        assert!(p(&["-m", "2x", "x"]).is_err());
-        assert!(p(&["-m", "", "x"]).is_err());
-        assert_eq!(
-            p(&["-m", "99999999999999999999", "x"]).unwrap().max_count,
-            Some(u64::MAX)
-        );
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            assert_eq!(p(&["-m1", "x"]).unwrap().max_count, Some(1));
+            assert_eq!(p(&["-m0", "x"]).unwrap().max_count, Some(0));
+            assert_eq!(p(&["-m", "+2", "x"]).unwrap().max_count, Some(2));
+            assert_eq!(p(&["-m", "-1", "x"]).unwrap().max_count, Some(u64::MAX));
+            assert_eq!(p(&["-m", " 1", "x"]).unwrap().max_count, Some(1));
+            assert!(p(&["-m", "2x", "x"]).is_err());
+            assert!(p(&["-m", "", "x"]).is_err());
+            assert_eq!(
+                p(&["-m", "99999999999999999999", "x"]).unwrap().max_count,
+                Some(u64::MAX)
+            );
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // Apple 批次 AA（A）：≤0 → dump 模式；消息为 strerror 风格
+            //（"Invalid argument"/"Result too large"，实测）。
+            let s = p(&["-m1", "x"]).unwrap();
+            assert_eq!((s.max_count, s.m_dump), (Some(1), false));
+            let s = p(&["-m0", "x"]).unwrap();
+            assert_eq!((s.max_count, s.m_dump), (None, true));
+            assert_eq!(p(&["-m", "+2", "x"]).unwrap().max_count, Some(2));
+            let s = p(&["-m", "-1", "x"]).unwrap();
+            assert_eq!((s.max_count, s.m_dump), (None, true));
+            assert_eq!(p(&["-m", " 1", "x"]).unwrap().max_count, Some(1));
+            assert!(p(&["-m", "-0", "x"]).unwrap().m_dump);
+            let e = p(&["-m", "2x", "x"]).unwrap_err();
+            assert_eq!(e.message, "Invalid argument");
+            assert!(!e.usage && e.code == 2);
+            assert!(p(&["-m", "", "x"]).is_err());
+            assert!(p(&["-m", "1 ", "x"]).is_err());
+            assert!(p(&["-m", "0x2", "x"]).is_err());
+            let e = p(&["-m", "99999999999999999999", "x"]).unwrap_err();
+            assert_eq!(e.message, "Result too large");
+            // 负溢出 → LLONG_MIN → dump（不报错）
+            assert!(p(&["-m", "-99999999999999999999", "x"]).unwrap().m_dump);
+            // LLONG_MAX 边界：合法（无限）；+1 → 溢出报错
+            assert_eq!(
+                p(&["-m", "9223372036854775807", "x"]).unwrap().max_count,
+                Some(9223372036854775807)
+            );
+            assert!(p(&["-m", "9223372036854775808", "x"]).is_err());
+        }
     }
 
     #[test]
     fn context_arg_errors() {
-        assert!(p(&["-A", "abc", "x"]).is_err());
-        assert!(p(&["-A", "2 ", "x"]).is_err());
-        assert!(p(&["-A", "-1", "x"]).is_err());
-        assert!(p(&["-A", "", "x"]).is_err());
-        assert_eq!(p(&["-A", " 2", "x"]).unwrap().after, 2);
-        assert_eq!(p(&["-C", "+2", "x"]).unwrap().before, 2);
-        // 错误消息回显原始参数
-        let e = p(&["-A", "2 ", "x"]).unwrap_err();
-        assert!(
-            e.message.contains("2 : invalid context length"),
-            "{}",
-            e.message
-        );
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            assert!(p(&["-A", "abc", "x"]).is_err());
+            assert!(p(&["-A", "2 ", "x"]).is_err());
+            assert!(p(&["-A", "-1", "x"]).is_err());
+            assert!(p(&["-A", "", "x"]).is_err());
+            assert_eq!(p(&["-A", " 2", "x"]).unwrap().after, 2);
+            assert_eq!(p(&["-C", "+2", "x"]).unwrap().before, 2);
+            // 错误消息回显原始参数
+            let e = p(&["-A", "2 ", "x"]).unwrap_err();
+            assert!(
+                e.message.contains("2 : invalid context length"),
+                "{}",
+                e.message
+            );
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // Apple 批次 AA（N12）：消息为 strerror 风格；负值 →
+            // "context argument must be non-negative: Invalid argument"
+            //（err 带 fmt + strerror 后缀，实测）。
+            assert!(p(&["-A", "abc", "x"]).is_err());
+            assert!(p(&["-A", "2 ", "x"]).is_err());
+            assert!(p(&["-A", "-1", "x"]).is_err());
+            assert!(p(&["-A", "", "x"]).is_err());
+            assert_eq!(p(&["-A", " 2", "x"]).unwrap().after, 2);
+            assert_eq!(p(&["-C", "+2", "x"]).unwrap().before, 2);
+            let e = p(&["-A", "2 ", "x"]).unwrap_err();
+            assert_eq!(e.message, "Invalid argument");
+            assert!(!e.usage && e.code == 2);
+            let e = p(&["-A", "-1", "x"]).unwrap_err();
+            assert_eq!(
+                e.message,
+                "context argument must be non-negative: Invalid argument"
+            );
+            let e = p(&["-A", "99999999999999999999", "x"]).unwrap_err();
+            assert_eq!(e.message, "Result too large");
+            // 负溢出同样 "Result too large"（ERANGE 先于负值检查）
+            let e = p(&["-A", "-99999999999999999999", "x"]).unwrap_err();
+            assert_eq!(e.message, "Result too large");
+            assert_eq!(p(&["-A", "-0", "x"]).unwrap().after, 0);
+        }
     }
 
     #[test]
@@ -1458,11 +2235,21 @@ mod tests {
     #[test]
     fn unknown_options() {
         let e = p(&["--bogus", "x"]).unwrap_err();
+        // Apple 批次 AA（L）：反引号前缀 + 单引号后缀。
+        #[cfg(target_vendor = "apple")]
+        assert!(e.message.contains("unrecognized option `--bogus'"));
+        #[cfg(not(target_vendor = "apple"))]
         assert!(e.message.contains("unrecognized option '--bogus'"));
         assert!(e.usage && e.code == 2);
         let e = p(&["-qQ", "x"]).unwrap_err();
+        #[cfg(target_vendor = "apple")]
+        assert!(e.message.contains("invalid option -- Q"));
+        #[cfg(not(target_vendor = "apple"))]
         assert!(e.message.contains("invalid option -- 'Q'"));
         let e = p(&["-e"]).unwrap_err();
+        #[cfg(target_vendor = "apple")]
+        assert!(e.message.contains("option requires an argument -- e"));
+        #[cfg(not(target_vendor = "apple"))]
         assert!(e.message.contains("option requires an argument -- 'e'"));
     }
 
@@ -1474,29 +2261,64 @@ mod tests {
 
     #[test]
     fn d_and_d_errors() {
-        // 单元进程未 setlocale（run() 的 cfg(not(test)) 门控保证——批次 Y）
-        // → C codeset → ASCII 引号（GNU 实测：引用风格随 locale，
-        // LC_ALL=C → '；UTF-8 → ‘ ’，见 quote_locale）。
-        let e = p(&["-d", "bogus", "x"]).unwrap_err();
-        assert_eq!(e.code, 1); // GNU 实测怪癖
-        assert!(
-            e.message
-                .contains("invalid argument 'bogus' for '--directories'"),
-            "{}",
-            e.message
-        );
-        assert!(
-            e.message
-                .contains("Valid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'")
-        );
-        let e = p(&["-D", "bogus", "x"]).unwrap_err();
-        assert_eq!(e.code, 2);
-        assert!(e.message.contains("unknown devices method"));
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            // 单元进程未 setlocale（run() 的 cfg(not(test)) 门控保证——批次 Y）
+            // → C codeset → ASCII 引号（GNU 实测：引用风格随 locale，
+            // LC_ALL=C → '；UTF-8 → ‘ ’，见 quote_locale）。
+            let e = p(&["-d", "bogus", "x"]).unwrap_err();
+            assert_eq!(e.code, 1); // GNU 实测怪癖
+            assert!(
+                e.message
+                    .contains("invalid argument 'bogus' for '--directories'"),
+                "{}",
+                e.message
+            );
+            assert!(
+                e.message
+                    .contains("Valid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'")
+            );
+            let e = p(&["-D", "bogus", "x"]).unwrap_err();
+            assert_eq!(e.code, 2);
+            assert!(e.message.contains("unknown devices method"));
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // Apple 批次 AA（K，grep_full.c case 'd'/'D' + errstr[2] 实测）：
+            // strcasecmp 精确匹配（无缩写）；非法 → rc2 "unknown --X option"
+            //（errx 无 usage）。
+            let e = p(&["-d", "bogus", "x"]).unwrap_err();
+            assert_eq!(e.code, 2);
+            assert!(!e.usage);
+            assert_eq!(e.message, "unknown --directories option");
+            let e = p(&["-D", "bogus", "x"]).unwrap_err();
+            assert_eq!(e.code, 2);
+            assert!(!e.usage);
+            assert_eq!(e.message, "unknown --devices option");
+            // 大小写不敏感（实测 -d RECURSE / -D SKIP 接受）
+            assert_eq!(
+                p(&["-d", "RECURSE", "x"]).unwrap().directories,
+                DirAction::Recurse
+            );
+            assert_eq!(p(&["-D", "SKIP", "x"]).unwrap().devices, DirAction::Skip);
+            // 无缩写（实测 -d rec → unknown）
+            assert!(p(&["-d", "rec", "x"]).is_err());
+            // -d recurse 副作用（N7/N6b）：force_names + LINK_SKIP（未显式置位时）
+            let s = p(&["-d", "recurse", "x"]).unwrap();
+            assert!(s.force_names);
+            assert_eq!(s.link, LinkBehave::Skip);
+            // -S 先置 Read → -d recurse 不降级
+            let s = p(&["-S", "-d", "recurse", "x"]).unwrap();
+            assert_eq!(s.link, LinkBehave::Read);
+            assert!(s.force_names);
+        }
     }
 
     #[test]
+    #[cfg(not(target_vendor = "apple"))]
     fn d_argmatch_abbreviation() {
         // GNU argmatch 语义：唯一前缀接受；多前缀 ambiguous（rc1）；精确优先。
+        //（Apple 无缩写——strcasecmp 精确匹配，见 d_and_d_errors。）
         assert_eq!(
             p(&["-d", "rec", "x"]).unwrap().directories,
             DirAction::Recurse
@@ -1528,6 +2350,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_vendor = "apple"))]
     fn quote_locale_rules() {
         // C locale（单元进程默认）：可打印 ASCII 原样；控制/高位字节八进制；
         // 右 quote（ASCII '）反斜杠转义；\\ 加倍；命定转义。
@@ -1681,18 +2504,39 @@ mod tests {
             assert!(!s.help, "{v}");
             assert!(s.color_when.is_some(), "{v}");
         }
-        for v in ["--color=bogus", "--color=", "--color=ALWAYSX"] {
-            let s = p(&[v, "x"]).unwrap_or_else(|e| panic!("{v}: {e:?}"));
-            assert!(s.help, "{v} → 帮助");
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            for v in ["--color=bogus", "--color=", "--color=ALWAYSX"] {
+                let s = p(&[v, "x"]).unwrap_or_else(|e| panic!("{v}: {e:?}"));
+                assert!(s.help, "{v} → 帮助");
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // Apple 批次 AA（G，grep_full.c COLOR_OPT 实测）：非法值 → rc2
+            // "unknown --color option"（errx 无 usage；非 GNU 的帮助怪癖）。
+            for v in [
+                "--color=bogus",
+                "--color=",
+                "--color=BOGUS",
+                "--color=ALWAYSX",
+            ] {
+                let e = p(&[v, "x"]).unwrap_err();
+                assert_eq!(e.code, 2, "{v}");
+                assert!(!e.usage, "{v}");
+                assert_eq!(e.message, "unknown --color option", "{v}");
+            }
         }
         // 解析错误仍优先（GNU：--help --bogus → rc2 同型）
         assert!(p(&["--color=bogus", "--bogus"]).is_err());
     }
 
     #[test]
+    #[cfg(not(target_vendor = "apple"))]
     fn pattern_file_missing_dies_before_help() {
         // GNU 实测：-f 缺失 → die `{prog}: {file}: {strerror}` rc2，
         // **先于** --help/--color=bogus（解析循环内即读）；-s 不抑制。
+        //（Apple：--help 即时 usage 退出——N15，见 apple_help_version_immediate。）
         let e = p(&["--help", "-f", "grep-rs-nofile-xyz"]).unwrap_err();
         assert_eq!(e.code, 2);
         assert!(!e.usage);
@@ -1702,5 +2546,260 @@ mod tests {
         assert!(text.ends_with("No such file or directory"), "{text}");
         // 帮助标志已置但错误先行（GNU：die 于循环内退出）
         // ——解析即 Err，help 无处生效。
+    }
+
+    // -----------------------------------------------------------------------
+    // Apple 批次 AA 专属（grep_full.c 源码 + 九轮探针实测；cfg 门控）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_y_alias() {
+        // I 项：-y 为 -i 静默别名（实测 -y needle 匹配 NEEDLE）。
+        assert!(p(&["-y", "x"]).unwrap().ignore_case);
+        assert!(p(&["-yi", "x"]).unwrap().ignore_case);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_u_reset_and_warnings() {
+        // N4：-U 重置 binbehave=BIN（顺序 last-wins；实测 -aU→消息、
+        // -Ua→文本、-IU→消息、-UI→消息）。
+        assert_eq!(p(&["-aU", "x"]).unwrap().binary_files, BinaryFiles::Binary);
+        assert_eq!(p(&["-Ua", "x"]).unwrap().binary_files, BinaryFiles::Text);
+        assert_eq!(p(&["-IU", "x"]).unwrap().binary_files, BinaryFiles::Binary);
+        // -UI：U 后 I → WithoutMatch（顺序 last-wins，实测 -UI→跳过）
+        assert_eq!(
+            p(&["-UI", "x"]).unwrap().binary_files,
+            BinaryFiles::WithoutMatch
+        );
+        // --binary 映射 'U'（grep_full.c long_options）
+        assert_eq!(
+            p(&["--binary", "x"]).unwrap().binary_files,
+            BinaryFiles::Binary
+        );
+        // M 项：Apple 侧 -u/--unix-byte-offsets 无警告（GNU 侧有——对照测试在 GNU 分支）
+        let s = p(&["-u", "x"]).unwrap();
+        assert!(s.warnings.is_empty());
+        let s = p(&["-uu", "x"]).unwrap();
+        assert!(s.warnings.is_empty());
+        let s = p(&["--unix-byte-offsets", "x"]).unwrap();
+        assert!(s.warnings.is_empty());
+        // case 'u'/MMAP_OPT → FILE_MMAP（man 页 "no effect"）
+        assert_eq!(p(&["-u", "x"]).unwrap().filebehave, FileBehave::Mmap);
+        assert_eq!(
+            p(&["--unix-byte-offsets", "x"]).unwrap().filebehave,
+            FileBehave::Mmap
+        );
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_h_sticky() {
+        // N1：-h 粘滞胜 -H（实测 -h -H / -H -h 均无前缀）。
+        assert_eq!(p(&["-H", "-h", "x"]).unwrap().with_filename, Some(false));
+        assert_eq!(p(&["-h", "-H", "x"]).unwrap().with_filename, Some(false));
+        assert_eq!(p(&["-H", "x"]).unwrap().with_filename, Some(true));
+        assert_eq!(p(&["-h", "x"]).unwrap().with_filename, Some(false));
+        assert_eq!(
+            p(&["--no-filename", "--with-filename", "x"])
+                .unwrap()
+                .with_filename,
+            Some(false)
+        );
+        assert_eq!(
+            p(&["--with-filename", "--no-filename", "x"])
+                .unwrap()
+                .with_filename,
+            Some(false)
+        );
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_force_names_and_link() {
+        // N6b/N7：-r/-R/-d recurse 置 force_names + LINK_SKIP（未显式置位时）；
+        // -p/-S/-O 显式置 linkbehave（rdar 25930963 + man 页）。
+        let s = p(&["-r", "x"]).unwrap();
+        assert!(s.force_names);
+        assert_eq!(s.link, LinkBehave::Skip);
+        let s = p(&["-R", "x"]).unwrap();
+        assert!(s.force_names);
+        assert_eq!(s.link, LinkBehave::Skip);
+        let s = p(&["--recursive", "x"]).unwrap();
+        assert!(s.force_names);
+        assert_eq!(s.link, LinkBehave::Skip);
+        // 显式 linkbehave 不被递归降级/升级
+        assert_eq!(p(&["-p", "x"]).unwrap().link, LinkBehave::Skip);
+        assert_eq!(p(&["-S", "x"]).unwrap().link, LinkBehave::Read);
+        assert_eq!(p(&["-O", "x"]).unwrap().link, LinkBehave::Explicit);
+        assert_eq!(p(&["-rS", "x"]).unwrap().link, LinkBehave::Read);
+        assert_eq!(p(&["-Sr", "x"]).unwrap().link, LinkBehave::Read);
+        assert_eq!(p(&["-Or", "x"]).unwrap().link, LinkBehave::Explicit);
+        assert_eq!(p(&["-rO", "x"]).unwrap().link, LinkBehave::Explicit);
+        assert_eq!(p(&["-pR", "x"]).unwrap().link, LinkBehave::Skip);
+        // 无递归选项 → force_names 恒 false、link Default
+        let s = p(&["-d", "read", "x"]).unwrap();
+        assert!(!s.force_names);
+        assert_eq!(s.link, LinkBehave::Default);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_num_cluster() {
+        // N14：簇内数字累加（j==0 或前一字符非数字 → 重置；A=B 同置）。
+        let s = p(&["-2n", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (2, 2));
+        assert!(s.line_number);
+        let s = p(&["-22", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (22, 22));
+        let s = p(&["-n2", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (2, 2));
+        // 前一字符非数字 → 重置（-2n3 → 3 而非 23）
+        let s = p(&["-2n3", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (3, 3));
+        let s = p(&["-x2", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (2, 2));
+        // 溢出 → "Result too large"（实测 -99999999999999999999n）
+        let e = p(&["-99999999999999999999n", "x"]).unwrap_err();
+        assert_eq!(e.message, "Result too large");
+        assert!(!e.usage && e.code == 2);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_long_msgs() {
+        // L 项：长选项 getopt 消息精确文案（实测）。
+        let e = p(&["--bogus=x", "y"]).unwrap_err();
+        assert_eq!(e.message, "unrecognized option `--bogus=x'");
+        assert!(e.usage && e.code == 2);
+        let e = p(&["--excl=x", "y"]).unwrap_err();
+        assert_eq!(e.message, "option `--excl' is ambiguous");
+        assert!(e.usage && e.code == 2);
+        let e = p(&["--help=x"]).unwrap_err();
+        assert_eq!(e.message, "option `--help' doesn't allow an argument");
+        assert!(e.usage && e.code == 2);
+        let e = p(&["--label"]).unwrap_err();
+        assert_eq!(e.message, "option `--label' requires an argument");
+        assert!(e.usage && e.code == 2);
+        let e = p(&["--mmap=x"]).unwrap_err();
+        assert_eq!(e.message, "option `--mmap' doesn't allow an argument");
+        assert!(e.usage && e.code == 2);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_context_optional() {
+        // N5：--context 可选参数——无值 → A=B=2 且不消费下一 argv
+        //（实测 --context needle g.txt → needle 为模式、2 行上下文）。
+        let s = p(&["--context", "needle", "g.txt"]).unwrap();
+        assert_eq!((s.before, s.after), (2, 2));
+        assert_eq!(
+            s.pattern_sources,
+            vec![PatternSource::Inline(b"needle".to_vec())]
+        );
+        assert_eq!(s.files, vec![OsString::from("g.txt")]);
+        let s = p(&["--context=3", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (3, 3));
+        let e = p(&["--context=", "x"]).unwrap_err();
+        assert_eq!(e.message, "Invalid argument");
+        let e = p(&["--context=abc", "x"]).unwrap_err();
+        assert_eq!(e.message, "Invalid argument");
+        // --context=-1 → 早分支后 "-1" 为数字簇（A=B=1，源码语义如实）
+        let s = p(&["--context", "-1", "x"]).unwrap();
+        assert_eq!((s.before, s.after), (1, 1));
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_help_version_immediate() {
+        // N15：--help 即时 usage（Err 空消息 + usage + rc2）；-V/--version
+        // 即时退出（置位后停止解析，后续参数不处理——含错误参数）。
+        let e = p(&["--help", "--bogus"]).unwrap_err();
+        assert!(e.message.is_empty());
+        assert!(e.usage && e.code == 2);
+        let e = p(&["--help", "-f", "grep-rs-nofile-xyz"]).unwrap_err();
+        assert!(e.message.is_empty() && e.usage && e.code == 2);
+        // 错误参数在前 → 错误先行
+        let e = p(&["--bogus", "--help"]).unwrap_err();
+        assert!(e.message.contains("unrecognized option"));
+        // -V 即时：簇内后续字符与后续 token 均不处理
+        let s = p(&["-V", "Q"]).unwrap();
+        assert!(s.version);
+        let s = p(&["-nVq", "x"]).unwrap();
+        assert!(s.version);
+        let s = p(&["--version", "--bogus"]).unwrap();
+        assert!(s.version);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_binary_files_case() {
+        // K 项：--binary-files strcasecmp 精确匹配（实测 BINARY/Text 接受）。
+        assert_eq!(
+            p(&["--binary-files=BINARY", "x"]).unwrap().binary_files,
+            BinaryFiles::Binary
+        );
+        assert_eq!(
+            p(&["--binary-files=Text", "x"]).unwrap().binary_files,
+            BinaryFiles::Text
+        );
+        assert_eq!(
+            p(&["--binary-files=WITHOUT-MATCH", "x"])
+                .unwrap()
+                .binary_files,
+            BinaryFiles::WithoutMatch
+        );
+        let e = p(&["--binary-files=bogus", "x"]).unwrap_err();
+        assert_eq!(e.message, "unknown --binary-files option");
+        assert!(!e.usage && e.code == 2);
+        let e = p(&["--binary-files"]).unwrap_err();
+        assert_eq!(e.message, "option `--binary-files' requires an argument");
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_filebehave() {
+        // E/N6a：解压与 mmap 选项接线（实现 AA-5；此处仅解析状态）。
+        let s = p(&["-Z", "x"]).unwrap();
+        assert_eq!(s.filebehave, FileBehave::Gzip);
+        assert!(!s.null_separator); // GNU -Z 为 null 分隔符——Apple 非
+        assert_eq!(p(&["-J", "x"]).unwrap().filebehave, FileBehave::Bzip2);
+        assert_eq!(p(&["-M", "x"]).unwrap().filebehave, FileBehave::Lzma);
+        assert_eq!(p(&["-X", "x"]).unwrap().filebehave, FileBehave::Xz);
+        // 簇内 last-wins（源码简单赋值序）
+        assert_eq!(p(&["-ZJ", "x"]).unwrap().filebehave, FileBehave::Bzip2);
+        assert_eq!(p(&["-JZ", "x"]).unwrap().filebehave, FileBehave::Gzip);
+        assert_eq!(
+            p(&["--decompress", "x"]).unwrap().filebehave,
+            FileBehave::Gzip
+        );
+        assert_eq!(
+            p(&["--bz2decompress", "x"]).unwrap().filebehave,
+            FileBehave::Bzip2
+        );
+        assert_eq!(p(&["--lzma", "x"]).unwrap().filebehave, FileBehave::Lzma);
+        assert_eq!(p(&["--xz", "x"]).unwrap().filebehave, FileBehave::Xz);
+        assert_eq!(p(&["--mmap", "x"]).unwrap().filebehave, FileBehave::Mmap);
+        // --null 仍为 null 分隔符（NULL_OPT → nullflag）
+        let s = p(&["--null", "x"]).unwrap();
+        assert!(s.null_separator);
+        assert_eq!(s.filebehave, FileBehave::Stdio);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_include_dir() {
+        // N6c：--include-dir man 文档化（Required；空格/等号形态）。
+        let s = p(&["--include-dir", "*", "x"]).unwrap();
+        assert_eq!(s.include_dirs, vec![b"*".to_vec()]);
+        assert_eq!(
+            s.pattern_sources,
+            vec![PatternSource::Inline(b"x".to_vec())]
+        );
+        let s = p(&["--include-dir=d", "x"]).unwrap();
+        assert_eq!(s.include_dirs, vec![b"d".to_vec()]);
+        let e = p(&["--include-dir"]).unwrap_err();
+        assert_eq!(e.message, "option `--include-dir' requires an argument");
     }
 }

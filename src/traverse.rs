@@ -13,6 +13,12 @@
 //!   `warning: recursive directory loop`（不影响 rc、`-s` 可抑制，
 //!   T02/H12/H24）；非常规条目 → `-D` 动作（read → 交输入处理，fifo 阻塞/
 //!   socket ENXIO 诊断如实复现，H13/H13b/H26；skip → 静默，H13）。
+//!   Apple 批次 AA-4（F4/F7）分叉：linkbehave 模型（rdar 25930963）——
+//!   `-r`/`-R` 均 lstat（LINK_SKIP，树内符号链接静默跳过、显式符号链接
+//!   操作数静默跳过）；仅 `-S`（LINK_READ → FTS_LOGICAL）树内跟随（断链 →
+//!   诊断 + rc2）；环警告词序 `warning: {path}: recursive directory loop`
+//!   且无 `-s` 门（util.c L193-196）；隐式 cwd 帧条目带 `./` 前缀
+//!   （fts(wd=".")，F5）。
 //! - 过滤器（include/exclude/exclude-from/exclude-dir）按 **basename** 匹配
 //!   （fnmatch、大小写敏感、不跨路径——G02/G16 实测）：include/exclude 族
 //!   只作用于文件（目录下降不被阻挡，H21/H41/G01；对显式文件操作数同样
@@ -26,8 +32,16 @@
 //! - 文件名前缀规则（H65b/H67/H79/H86 实测）：show_name = 操作数 > 1 ||
 //!   （递归 && 存在目录操作数）；-h/-H 覆盖（在 runner 计算）。
 
-use crate::args::{DirAction, Settings};
+use crate::args::{DirAction, LinkBehave, Settings};
 use crate::runner::{file_diag, os_strerror};
+// Apple 批次 AA-4（F7）：环警告词序分叉（Apple `warning: {path}: ...` vs
+// GNU `{path}: warning: ...`）专用诊断。
+#[cfg(target_vendor = "apple")]
+use crate::runner::loop_diag;
+// Apple 批次 AA-5：errno 残值影子注记（复刻 Apple warn 粘滞残值链——
+// probe-aa5 P9 实测：目录/缺失操作数的失败 errno 会链入后续库错误诊断）。
+#[cfg(target_vendor = "apple")]
+use crate::decompress;
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -131,7 +145,17 @@ impl<'s> Traversal<'s> {
             operands: s.files.clone(),
             op_pos: 0,
             frames: Vec::new(),
-            follow: s.recursive == Some(true),
+            // Apple 批次 AA-4（F4）：Apple linkbehave 模型（rdar 25930963，
+            // grep_tree util.c L149-170）——-r/-R/-d recurse 默认 LINK_SKIP
+            //（FTS_PHYSICAL：树内符号链接 lstat 静默跳过）；仅显式 -S
+            //（LINK_READ → FTS_LOGICAL）树内跟随；-O（Explicit）仅顶层操作数
+            // 跟随（COMFOLLOW），树内仍 PHYSICAL。GNU：-R 跟随语义（H70/H70b
+            // 实测：粘滞 Some(true)）。
+            follow: if cfg!(target_vendor = "apple") {
+                s.link == LinkBehave::Read
+            } else {
+                s.recursive == Some(true)
+            },
             cwd_implicit,
             cwd_done: false,
             implicit_stdin: s.files.is_empty() && !cwd_implicit,
@@ -174,10 +198,32 @@ impl<'s> Traversal<'s> {
         if op.as_bytes() == b"-" {
             return Some(InputSpec::Stdin);
         }
+        // Apple 批次 AA-4（F3）：LINK_SKIP + 递归 → 显式操作数符号链接
+        // 静默跳过（grep_tree FTS_PHYSICAL → FTS_SL/FTS_SLNONE → 安静
+        // break；rdar 25930963；probe4b #23/#25、probe4c #16、probe4e #5
+        // 实测：rc1 无输出无诊断）。-S（Read）/-O（Explicit，COMFOLLOW
+        // 顶层跟随）不受影响——下方 stat 语义即两侧一致行为。
+        #[cfg(target_vendor = "apple")]
+        {
+            if self.s.directories == DirAction::Recurse
+                && self.s.link == LinkBehave::Skip
+                && std::fs::symlink_metadata(&op)
+                    .map(|m| m.is_symlink())
+                    .unwrap_or(false)
+            {
+                return None;
+            }
+        }
         // GNU 实测：操作数 stat 跟随符号链接（T03/T05/T06/H09/H10/H11）
         let md = match std::fs::metadata(&op) {
             Ok(m) => m,
             Err(e) => {
+                // Apple AA-5：失败 errno 注记影子（Apple stat/open 失败 →
+                // grep_open warn 残值链同源；诊断文本仍用 live e）。
+                #[cfg(target_vendor = "apple")]
+                if let Some(code) = e.raw_os_error() {
+                    decompress::note_errno(code);
+                }
                 if !ctx.suppress {
                     file_diag(ctx.out, ctx.err, ctx.prog, op.as_bytes(), &os_strerror(&e));
                 }
@@ -194,6 +240,10 @@ impl<'s> Traversal<'s> {
                 DirAction::Read => {
                     // 默认/显式 read：目录按普通文件打开 → EISDIR 诊断
                     // （H22/H23/T10 实测；当前消息与既有行为一致）
+                    // Apple AA-5：Apple 走 grep_open → read(dirfd) EISDIR
+                    // 自然置 errno（残值链源）——本短路等价注记。
+                    #[cfg(target_vendor = "apple")]
+                    decompress::note_eisdir();
                     if !ctx.suppress {
                         file_diag(ctx.out, ctx.err, ctx.prog, op.as_bytes(), "Is a directory");
                     }
@@ -281,7 +331,12 @@ impl<'s> Traversal<'s> {
                 if self.follow {
                     let cur = (md.dev(), md.ino());
                     if ancestors.contains(&cur) {
-                        // 环警告（T02/H12 实测：不影响 rc；H24 实测：-s 可抑制）
+                        // 环警告（T02/H12 实测：不影响 rc；H24 实测：-s 可
+                        // 抑制）。Apple 批次 AA-4（F7）：Apple FTS_DC 警告
+                        // 无 sflag 门（util.c L193-196——实测 -s 仍发警告；
+                        // GNU H24 分叉）。仅 LINK_READ 树可达（Skip 下
+                        // 符号链接早跳，无环可检测）。
+                        #[cfg(not(target_vendor = "apple"))]
                         if !ctx.suppress {
                             file_diag(
                                 ctx.out,
@@ -291,6 +346,8 @@ impl<'s> Traversal<'s> {
                                 "warning: recursive directory loop",
                             );
                         }
+                        #[cfg(target_vendor = "apple")]
+                        loop_diag(ctx.out, ctx.err, ctx.prog, path.as_bytes());
                         continue;
                     }
                 }
@@ -342,7 +399,9 @@ impl<'s> Traversal<'s> {
         });
     }
 
-    /// 隐式 cwd 帧（F12）：基路径为空（连接名时无分隔符），条目来自 "."。
+    /// 隐式 cwd 帧（F12）：条目来自 "."。Apple 批次 AA-4（F5）：fts(wd=".")
+    /// 条目路径带 "./" 前缀（probe4 #34 实测 "./sub/deep.txt"）；GNU F12
+    /// 实测：裸名（基路径空，连接名时无分隔符）。
     fn push_cwd_frame(&mut self, ctx: &mut Ctx<'_>) {
         let path = OsString::from(".");
         let entries = match self.read_names(&path, ctx) {
@@ -355,8 +414,12 @@ impl<'s> Traversal<'s> {
                 anc.push((md.dev(), md.ino()));
             }
         }
+        #[cfg(target_vendor = "apple")]
+        let frame_path = OsString::from(".");
+        #[cfg(not(target_vendor = "apple"))]
+        let frame_path = OsString::new();
         self.frames.push(Frame {
-            path: OsString::new(),
+            path: frame_path,
             entries,
             pos: 0,
             ancestors: anc,

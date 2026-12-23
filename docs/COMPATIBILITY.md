@@ -37,7 +37,7 @@
 | D16 | Linux | ERE 锚后段族病理边缘：(1) 未探测的链式组合——锚 ε 移除后再随操作符/花括号（`x${0}*y`）、双锚链溢出（`x$$${32768}y`）、操作符链后随花括号（`x$*{2}y`）等，stage-2 dfa.c closure 细节未逐一探测，本方按「链状态延续」规则近似；(2) `-o`/`-b` 区间在锚后段族走 GNU stage-1 文案（剥离操作符/`{` 后解析余部），与本方选择语义分叉（同 D4 前导族登记）——**细化（M4-T4 probeL7 实测）**：`$`/`^` 中段量化（`$*`/`$?`/`^*`/`^?`/`${0}`）选择语义两端一致（ε 移除），但 `-o` 在量化锚不保持于匹配位置时 GNU 发零区间（grepbuf 选择循环 prtext 恒计 n=1/outleft + print_line_middle 跳过零宽区间；机制已核 src/grep.c），本方发区间——分叉锁定为位置相关断言保持语义（非纯句法可建模）；锚保持时（`x$*` 于 "x"）双端正常；(3) GNU 大区间展开缓慢（`a{2,32767}` 树展开超差分 harness 10s 超时——两端行为手动核对一致 rc0 命中，非差异）；(4) **断言量化族（M4-T4 已处置）**：未分组 `\b`/`\B` + `*?+`/`{...}`——GNU 引擎按 locale 分叉（C=自有 DFA 树语义：`{1}`≡裸断言、`*?`≡ε；UTF-8=glibc 回退 RE_SYNTAX_EGREP：`*?+`≡required、有效区间恒死），本方原 rc2 "Invalid preceding regular expression"（glibc REG_EXTENDED 拒 `\b{op}`——ctest 双路径实测根因）；现 normalize_ere 处置：`*?+` 剥操作符、`{0}` ε 移除、其余有效区间死片段 `$0`、溢出小写 too_big、无效形态字面量化（`\b` 前缀翻转 `{}` 命运）、laststart 保持告警——对齐 GNU-UTF8 目标（C-locale 分叉登记；完整矩阵见基线节 15）；(5) **组内 es 段首操作符形状（M4-T4 fuzz 后续已处置）**——组内（depth>0）es 段首（模式首/`(`/`|`/锚/断言/被剥 es 算子后）`*?+` 链紧邻 `)`（`(^?)`/`($*)`/`(x^?)`/`(\b?)`/`(*)`/`(a|*)`/`((|*))`/`(^?)y`/`((*^?)` 等 16 形态）→ GNU stage-1（bundled regex）"Unmatched ( or \(" rc2、**无警告**（stage-1 错误抑制 stage-2）；处置 = normalize_ere es/depth/pending_rparen（剥链后 `)` 不入输出 → 未闭 `(` → 本方 glibc REG_EPAREN 同消息，regerror 表逐字节一致）；形状探针 29/29 一致（非触发：链后非 `)`——`(^?y)`/`(x*?)`/`(*|x)`/`(^{2})` 等）；(6) **多锚链模型（已处置）**——GNU postfix 操作数语义：`*`/`?` 绑定**最近未消费锚**、同锚多算子传递绑定（去重）、交错链各自绑定、仅链尾锚 ε 移除（`x$$*y` 于 "xy" rc1——首锚保留 firing、`x$**y`/`x$+*y`/`x^*^*y` rc0、`x$$$*y` rc1、`^^?y` rc0+警告）；fuzz idx=205 `Ec*[0147]*^^?` 假阳性修复（旧首锚截断模型误删全链 → chain_anchor/pending_dels/flush_anchor_dels）；探针 13/13 一致；(7) **回退触发面分叉（登记 + 生成器过滤）**——多字节 locale 且树含非 digit 命名类（GNU prednames[] 仅 `digit` single_byte_only=true；-i 重映射 upper/lower→alpha）/非 digit 区间（`[a-c]`；digit 区间经 setbit 安全）/反转 `[^…]`/括号内多字节字符（MBCSET）/反向引用 → glibc 回退；回退期 GNU 行模式 = glibc-raw 于合并串 vs 本方 normalize+REG_EXTENDED → 自有-DFA-only 退化形态分叉（en_US.utf8 实测：`A|[a-c]|{0,2}` 于 "d" GNU rc1/本方 rc0；C locale 双端一致）；非触发：枚举 `[abc]`（-i 折叠亦安全）、`[[:digit:]]`；(8) **`-o` 分支首退化区间（登记 + 生成器过滤）**——GNU `-o` 区间恒来自 stage-1 glibc-raw re_search（行选择来自 stage-2）；判别探针实测：`-b` 单独安全（双端一致）、分叉仅 `-o`（`-b -o` 同——区间携带偏移）——分支首退化区间族（`FaA||*{0,2}b`/`b0E?|{0,1}b[XYZ]?`/`f.|{0,2}{2,3}D()`：本方 `()` 退化 vs glibc raw 字面量——fuzz idx=27/195/381） | 断言量化族/多锚链模型/组内 es 段首形状已处置（M4-T4：AQ01–AQ30 + LR01–LR11 + 模糊多种子扫 4×400 全绿 + 单测 8 组）；`$`/`^` -o 零区间、回退触发面、`-o` 分支首退化区间登记（生成器过滤）；`x*{2}` 算子后区间未锁角 | M4-T3 登记 / M4-T4 复核 + fuzz 后续（链模型/es 段首形状已处置；触发面/-o 分支首登记） |
 | D18 | 平台 | 空模式编译语义：glibc regcomp 接受 `''`（编译成功且命中所有记录——GNU 对齐基线；`-e ''`/`-f` 空行/位置参数空模式路径）；**BSD/macOS regcomp 拒绝**（REG_EMPTY 14 "empty (sub)expression"——CI macos-15-intel 实测）。**Apple grep 实测（本地批次 Y cmp_apple）：空模式命中所有记录——Apple grep 自身以 matchall 绕过 regcomp 的空模式拒绝**（与 GNU 基线同向；原登记「同错族——macOS 待实测」已由实测解除） | **产品层处置落地（本地批次 Y）**：Apple 平台合成空模式（`synthetic_empty`，cfg target_vendor="apple"）——平台统一 GNU/Apple 对齐；Linux 路径零改动。批次 Z-远程「无产品层处置 + 非 gnu 断言 REG_EMPTY 测试分叉」处置被上述实测取代（测试改平台统一命中断言；本行登记内容保留、编号改 D18 避免与平台分歧汇总 D17 冲突） | 已处置（批次 Y 合成 + 批次 Z-远程登记合并） | M3 macOS 实测（已实证） |
 
-| D17 | macOS | Apple grep（BSD grep 2.6.0-FreeBSD）与 GNU 3.11/本方 GNU 模型的平台分歧：`-w ''` 恒不中、`-L` 不反转 rc、`-m0` 输出命中、二进制消息模型（stdout 无前缀 + 32KB 窗口）、`-r/-R` 均 LINK_SKIP、`-Z`=解压（GNU=NUL 分隔）、GREP_OPTIONS 被支持、`--color` 仅 GREP_COLOR（非法值 rc2）、ERE 前导操作符 regcomp 拒绝、错误文案 BSD 风格、重复上限 255、`.` 匹配 NUL | **登记（保持 GNU 模型）**：双方一致处已对齐——REG_ENHANCED（ERE 反向引用等）与空模式合成（matchall 语义）经垫片/引擎落地；其余分歧如实登记（详见「Apple grep 实测语义基线」分歧汇总表） | 批次 Y 登记；追平决策待用户 |
+| D17 | macOS | Apple grep（BSD grep 2.6.0-FreeBSD）与 GNU 3.11/本方 GNU 模型的平台分歧：`-w ''` 恒不中、`-L` 不反转 rc、`-m0` 输出命中、二进制消息模型（stdout 无前缀 + 32KB 窗口）、`-r/-R` 均 LINK_SKIP、`-Z`=解压（GNU=NUL 分隔）、GREP_OPTIONS 被支持、`--color` 仅 GREP_COLOR（非法值 rc2）、ERE 前导操作符 regcomp 拒绝、错误文案 BSD 风格、重复上限 255、`.` 匹配 NUL | **批次 AA 追平落地完成（2026-12-23）**：用户确认「需要追平」——AA-1 选项层 / AA-2 引擎层 / AA-3 二进制-编码 / AA-4 输出-语义 / AA-5 解压全部以 `cfg(target_vendor="apple")` 门控落地（Linux 路径零改动、保持 GNU 模型）；逐分歧实测证据与落地细节见「Apple grep 实测语义基线」与 PROGRESS 批次 AA 检查点；余豁免登记：包装名（zgrep）检测、stdout 写失败 `err(2,"stdout")` 文案、模式内嵌 NUL | 批次 AA 已落地（2026-12-23）；CI macOS job 验证平台行为 |
 
 ## 行为矩阵
 
@@ -68,7 +68,7 @@ macOS 列（2026-12-22 批次 Y 本机实测）：**M-DONE**=Apple grep 对照�
 | 输入 | `-z` NUL 分隔；输出终止符=记录分隔符（未尾记录也补）；`-z -n` 行号=记录号 | GNU 一致 | T14,I10,I11 | L-DONE | M-DONE（T14 + Apple `--null` 记录切分一致） |
 | 输入 | 非法 UTF-8/非 UTF-8 路径：参数与数据按字节（OsStr 全链路）；诊断名原始字节（D13 已处置；argv[0] 前缀 lossy 登记） | GNU 一致 | I14,差分 N 组 | L-DONE | VERIFY |
 | 输出 | `-n` 行号、`-b` 偏移（0 基、每输入重置、`-o` 时=记录起始+区间起点）、前缀顺序 name:line:offset | GNU 一致 | T12,P01,P15,P16 | L-DONE | M-DONE（T12） |
-| 输出 | 分隔符按行类型：匹配行 `:`、上下文行 `-`；`-Z` 仅替换文件名分隔符为 NUL；`-T` 前缀后加 `\t`（**GNU `len != 0` 条件——空内容行不发 tab**）；`-T` 对齐宽度 = 位数(st_size + (-n?1:0))（常规文件）或 19（非常规——INTMAX_MAX 位数；实测管道 18 空格；填充在色序列内） | GNU 一致 | P08–P10,C20,CO70–CO73,format 单测 | L-DONE | M-分歧（`-Z`=解压语义异，D17；`-T` 未测） |
+| 输出 | 分隔符按行类型：匹配行 `:`、上下文行 `-`；`-Z` 仅替换文件名分隔符为 NUL；`-T` 前缀后加 `\t`（**GNU `len != 0` 条件——空内容行不发 tab**）；`-T` 对齐宽度 = 位数(st_size + (-n?1:0))（常规文件）或 19（非常规——INTMAX_MAX 位数；实测管道 18 空格；填充在色序列内） | GNU 一致 | P08–P10,C20,CO70–CO73,format 单测 | L-DONE | M-已对齐（批次 AA-1/AA-5：Apple `-Z`=解压已实现同名同义——基线节；输出 NUL 分隔与 `-T` Apple 选项子集无对应——批次 Y 实测） |
 | 输出 | `-o`：非重叠、零宽不打印但算命中、`-x -o` 发覆盖区间、多模式同起始最长 | GNU 一致 | T10,T11,M02,M09,M14,W03 | L-DONE | M-DONE（T10/T11） |
 | 输出 | `-c` 计数（含零计数、`-v`、多文件前缀、`-Z`）；`-l`/`-L`（首中即停/零中发名）；优先级 q>l/L>c>行 | GNU 一致 | T07,P05–P09,I16 | L-DONE | M-分歧（`-L` rc，D17；`-c`/`-l` 一致 T07） |
 | 输出 | `-q`：首中即退 0（先前错误仍发）；无中时错误仍 2 | GNU 一致 | T08,T18,I06,I07 | L-DONE | M-DONE（T08/T18） |
@@ -80,7 +80,7 @@ macOS 列（2026-12-22 批次 Y 本机实测）：**M-DONE**=Apple grep 对照�
 | 遍历 | `-r -R -d -D --include --exclude --exclude-from --exclude-dir`、链接/环/断链/权限 | **已对齐**：流式展开 + `-d/-r/-R` 后者优先 + basename 过滤 + 环检测（详见「目录遍历实测语义基线」；D14 同批处置） | 差分 traversal_* 组 + traverse 单测 | L-DONE | M-分歧（`-r/-R` 均 LINK_SKIP 不跟随，D17；include/exclude 最后规则赢一致） |
 | 二进制 | `-a -I -U --binary-files=`、检测启发式、消息流 | **已对齐**（D12 已处置）：窗口 98304 + 行级粘滞 + 段级计数 + `-I` 分模式覆盖；`-U` 遗留无效果保持；**dev_null_output**（stdout=/dev/null → GNU out_quiet：stderr 消息抑制；rc/正常输出不变——实测）本方消息门控同型 | 差分 B/W/R/S 组 + cli + CO56 | L-DONE | M-分歧（消息模型/32KB 窗口，D17；`-a`/rc 一致） |
 | color | `--color` 效果全组：SGR 序列（start `\x1b[<色>m\x1b[K`/end `\x1b[m\x1b[K`；`ne` 去 `\x1b[K`）、GREP_COLORS 语法（中止/未知名/空名/mt/ms/mc/rv/ne）、legacy GREP_COLOR + 弃用警告（-s 不抑制）、auto 判定（possibly_tty+TERM+isatty）、体着色（middle/tail/mid 等价/rv 互换/失衡 quirk）、头/组分隔/-c/-l 着色、D15/NUL/-z 交互 | **已对齐**（M2-T12，详见「color 输出实测语义基线」） | 差分 CO01–CO75 + PTY01–PTY11 + color/format 单测 | L-DONE | M-分歧（仅 GREP_COLOR + 非法值 rc2，D17） |
-| `-z`/`-Z`/`-U` 平台差异 | GNU `-Z`=--null；Apple `-Z`=gzip 输入；GNU `-U`=遗留 | 平台分别断言 | — | Linux 侧 DONE（`-Z`/`-U` 实测） | M-部分（`--null` 支持且与 GNU `-z` 一致——T14；`-Z`=解压实测：gz 命中/损坏魔数普通文件回落原样读/管道无命中 rc1；`-U` 未测） |
+| `-z`/`-Z`/`-U` 平台差异 | GNU `-Z`=--null；Apple `-Z`=gzip 输入；GNU `-U`=遗留 | 平台分别断言 | — | Linux 侧 DONE（`-Z`/`-U` 实测） | **M-DONE（批次 AA-5 落地）**：`--null` 与 GNU `-z` 一致（T14）；`-Z`/`-J`/`-M`/`-X` 解压已实现且对齐 Apple——四格式命中/gz 直通（非魔数原样含 NUL）/bz2 魔数错 lseek(0) plain 粘滞回落（管道 ESPIPE 链）/xz CONCATENATED 多流/lzma alone + errno 残值链诊断 + stdin-only rc + EOF 尾巴块照发；probe5 电池 54/54；`-U` 未测 |
 | `-P` PCRE | 参照支持（PCRE2 10.46） | **已对齐**（D2 已处置：dlopen 策略）：左端优先、单模式计数检查、`-x` 锚定覆盖、UTF 模式随 locale、错误文案=pcre2 原文；非法主语 rc1 静默两侧一致（D15 已处置）；CASELESS+UTF 无 UCP 仍折叠 é~É（U08 复测纠正旧注） | 差分 pcre_* 组（P01–P21 + U 组）+ engine/pcre 单测 | L-DONE | M-DONE（本方 brew pcre2 dlopen 实测可用；Apple grep 无 `-P` 不可对照） |
 | locale | LC_ALL=C 字节语义；UTF-8 locale 全组（折叠、`-w` 词构成、D15 编码错误抑制/消息、上下文粘滞） | **已对齐**（M4-T2，详见「locale 与 Unicode 实测语义基线」） | 差分 U01–U94 + context/fixed/uni/engine 单测 | L-DONE | VERIFY（C locale 夹具一致；UTF-8 组未测） |
 | 输出 | 编码错误行抑制+EOF `{prog}: {name}: binary file matches`（仅 Binary 模式；`-q/-c/-l` 不置位、`-I` 无消息、`-a`/C locale 不检查；上下文坏行粘滞截断+`used` 分隔符） | GNU 一致（probeL5 + U70–U88） | U70–U88,context 单测 | L-DONE | VERIFY |
@@ -707,7 +707,9 @@ cmp_apple 23 对齐点并排、cmp_fixtures 18 夹具并排 18/18）。探测工
      bzip2=BZ2（魔数错→lseek(0) 回落，管道 ESPIPE）/xz/lzma；实测
      `-Z` gz 文件命中、损坏魔数普通文件回落原样读（无命中 rc1）、
      管道损坏魔数 rc1。实现为 dlopen 式库链接（zlib/libbz2/liblzma），
-     非外部命令。
+     非外部命令。**已对齐（批次 AA-5 落地，2026-12-23）**：本方
+     `-Z`/`-J`/`-M`/`-X` 以 cfg(apple) 门控实现同名解压语义——见
+     「本方对齐措施」第 6 条与 probe5 电池（54/54）详情。
   7. GREP_OPTIONS 被支持（空格分隔、无反斜杠转义）；GNU 3.11 忽略。
   8. `--color` 仅 GREP_COLOR 环境变量、非法值 errx rc2（GNU=帮助+rc0
      怪癖）；无 GREP_COLORS 全语法。
@@ -733,12 +735,40 @@ cmp_apple 23 对齐点并排、cmp_fixtures 18 夹具并排 18/18）。探测工
 5. 测试平台门控：glibc 专属断言（`.` 不匹配 NUL、GNU 文案表）
    `cfg(not(target_vendor = "apple"))`；新增 Apple 侧断言
    （dot_matches_nul_apple、regcomp_error_bsd_text_apple）。
+6. **解压管线（批次 AA-5 落地，2026-12-23，`native/decomp.c` +
+   `src/decompress.rs`，`cfg(target_vendor="apple")` 门控）**：
+   `-Z`=gzip / `-J`=bzip2 / `-M`=lzma / `-X`=xz（filebehave last-wins
+   与 Apple 赋值语义一致；`-Z --mmap`→MMAP 生效、`--mmap -Z`→GZIP 生效、
+   `-u`=MMAP；全局 filebehave 逐文件一致应用）。C 垫片逐行复刻 file.c
+   grep_open/refill/dread：GZ=`gzdopen`+gzread **直通**（非 gz 原样字节含
+   NUL）、BZ=`BZ2_bzdopen`+`BZ_DATA_ERROR_MAGIC`→close+plain 粘滞+
+   `lseek(fd,0)` 原样读（管道 ESPIPE→"Illegal seek" 诊断+rc1 链）、
+   XZ=`lzma_stream_decoder(UINT64_MAX,LZMA_CONCATENATED)` 多流、
+   LZMA=`lzma_alone_decoder`；open 时早 refill 失败=open 失败（Apple
+   "catches errors early"，裸 strerror 诊断）；EOF 尾巴块（-c 计数/-l/-L
+   发名/二进制消息）无条件照发（fgetln NULL 与 len==0 同 break）。
+   **errno 影子机制**：Apple warn 打印粘滞残值 errno、Rust 运行时扰动
+   live errno → 垫片内 syscall 失败点记录残值 + `grs_dnote` 外源注记
+   （traverse metadata Err 臂/目录短路 EISDIR/runner open 竞态臂）；
+   进程起始影子=0（"Undefined error: 0" 全等）。**stdin-only rc**
+   （grep.c __APPLE__ L795-801：无文件操作数且非递归→`exit(!matched)`
+   完全忽略 file_err、rc∈{0,1}）。SDK 无 lzma.h → 自声明 ABI（布局源自
+   brew XZ 5.8.4 头、append-only 旧库安全；abi_probe 实测：系统 liblzma
+   经 dyld shared cache 兼容、STREAM_END 后 FINISH 良性→无尾换行尾行
+   存活）。grep_close 不调库级清理（与 Apple 自身泄漏净效果一致）。
+   豁免登记：包装名（zgrep）检测、stdout 写失败 `err(2,"stdout")` 文案、
+   模式内嵌 NUL。验证：probe5 电池 54/54 + 回归 battery3 61 / AA-2 49 /
+   probe4 系 112 全绿 + lib 188/cli 40。
 
 ### 未测项（保持 VERIFY）
 
-`-z` 记录含 `\n` 与 REG_NEWLINE 交互、`--label`、非 UTF-8 路径诊断、
-UTF-8 locale 全组（折叠/词构成/编码错误抑制）、SIGPIPE 141、`-T`、
-color 输出细节（Apple 仅 GREP_COLOR）、GREP_OPTIONS 具体解析边界、
-`-Z` 多流串联（CONCATENATED）细节、`-d/-D` 动作矩阵、长选项歧义消息
-文案。差分套件（逐字节 GNU 对照）本机不可跑（无 GNU 参照）——归
-Linux CI。
+余未测：`-z` 记录含 `\n` 的病态组合（REG_NEWLINE 基础语义已由 AA-2
+`-z` 电池 7 例实测）、非 UTF-8 路径诊断、`-d/-D` 动作矩阵全组、长选项
+歧义消息文案、包装名（zgrep）检测（豁免登记）。批次 AA-1..AA-5 已实测
+移出本清单：`--label`（仅 stdin——AA-4）、color 输出细节（仅
+GREP_COLOR——AA-4 全族两侧字节一致）、GREP_OPTIONS 注入解析（AA-1
+对照一致）、UTF-8 locale 重点组（AA-3 双 locale 电池：折叠/词构成/
+非法字节 NOMATCH/-F 非法模式 rc2）、`-Z` CONCATENATED 多流（AA-5
+probe5 MULTI_XZ）、SIGPIPE 141（AA 调研确认对齐）、`-T`（Apple 选项
+子集无此项——批次 Y 实测）。差分套件（逐字节 GNU 对照）本机不可跑
+（无 GNU 参照——设计基线，参照缺失必须失败）——归 Linux CI。

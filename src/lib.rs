@@ -11,6 +11,7 @@
 //! - `binary`：二进制文件检测（窗口预扫描 + 首读回放，M3-T3）；
 //! - `traverse`：流式目录遍历展开（-r/-R/-d/-D 与过滤器，M3-T1/T2）；
 //! - `context`：上下文状态机（-A/-B/-C、组分隔、-m 交互）；
+//! - `decompress`：Apple 输入解压适配（-Z/-J/-M/-X，批次 AA-5）；
 //! - `format`：前缀/分隔符/-T/-Z 输出格式；
 //! - `runner`：搜索编排与退出状态聚合。
 
@@ -18,6 +19,8 @@ pub mod args;
 pub mod binary;
 pub mod color;
 pub mod context;
+#[cfg(target_vendor = "apple")]
+pub mod decompress;
 pub mod engine;
 pub mod format;
 pub mod input;
@@ -25,8 +28,9 @@ pub mod runner;
 pub mod traverse;
 pub mod uni;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
 /// 程序入口：返回进程退出码。
@@ -54,8 +58,19 @@ pub fn run(
     unsafe {
         libc::setlocale(libc::LC_ALL, c"".as_ptr());
     }
-    let prog_str = prog.to_string_lossy().into_owned();
+    let prog_lossy = prog.to_string_lossy().into_owned();
+    // Apple 批次 AA（J）：诊断前缀 = basename(argv[0])——Apple libc
+    // getprogname() 返回可执行名（实测：全路径调用 /usr/bin/grep 仍显示
+    // "grep:"）。GNU 侧实测用完整 argv[0]（pgrep-x 副本 → "pgrep-x: ..."）。
+    #[cfg(target_vendor = "apple")]
+    let prog_str = basename(&prog_lossy).to_string();
+    #[cfg(not(target_vendor = "apple"))]
+    let prog_str = prog_lossy;
     let base = basename(&prog_str);
+    // Apple 批次 AA（F）：GREP_OPTIONS 注入（grep_full.c L398-431：
+    // strsep(" ") 切分、空 token 跳过、插入 argv[0] 后、选项解析前）。
+    // GNU 侧不支持该变量（登记；非 Apple 平台原样返回）。
+    let args = inject_grep_options(args);
     // 实测：POSIXLY_CORRECT 存在（任意值，含空）即停止选项排列
     let posixly_correct = std::env::var_os("POSIXLY_CORRECT").is_some();
     match args::parse(&args, posixly_correct) {
@@ -118,6 +133,36 @@ fn basename(prog: &str) -> &str {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(prog)
+}
+
+/// Apple 批次 AA（F）：GREP_OPTIONS 环境变量注入口（读 env；纯逻辑见
+/// inject_grep_options_with）。
+pub fn inject_grep_options(args: Vec<OsString>) -> Vec<OsString> {
+    inject_grep_options_with(std::env::var_os("GREP_OPTIONS").as_deref(), args)
+}
+
+/// 注入核心（可测试纯函数）：非 Apple 平台原样返回 args（GNU 侧不支持
+/// GREP_OPTIONS——登记）；Apple：strsep(" ") 切分、空 token 跳过、插入
+/// 原 args 之前（即 argv[0] 后、其余选项前——grep_full.c L398-431）。
+fn inject_grep_options_with(eopts: Option<&OsStr>, args: Vec<OsString>) -> Vec<OsString> {
+    if !cfg!(target_vendor = "apple") {
+        return args;
+    }
+    let Some(eopts) = eopts else {
+        return args;
+    };
+    let bytes = eopts.as_bytes();
+    if bytes.is_empty() {
+        return args;
+    }
+    let mut extra: Vec<OsString> = Vec::new();
+    for tok in bytes.split(|&b| b == b' ') {
+        if !tok.is_empty() {
+            extra.push(OsStringExt::from_vec(tok.to_vec()));
+        }
+    }
+    extra.extend(args);
+    extra
 }
 
 /// 帮助文本：如实报告已实现功能与本项目身份（不冒充 GNU/Apple 软件）。
@@ -197,11 +242,25 @@ mod tests {
 
     #[test]
     fn help_and_version_are_honest() {
-        let (out, _, code) = run_str(&["--help"], b"");
-        assert_eq!(code, 0);
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("not GNU software"));
-        assert!(text.contains("Usage: grep-rs"));
+        // Apple 批次 AA（N15）：--help 即时 usage() → stderr + rc2
+        //（GNU 实测 stdout 帮助 rc0）。--version 两侧均 rc0 stdout
+        //（文本 D10 豁免——诚实身份）。
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let (out, _, code) = run_str(&["--help"], b"");
+            assert_eq!(code, 0);
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("not GNU software"));
+            assert!(text.contains("Usage: grep-rs"));
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            let (out, err, code) = run_str(&["--help"], b"");
+            assert_eq!(code, 2);
+            assert!(out.is_empty());
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains("Usage: grep-rs [OPTION]..."), "{text}");
+        }
         let (out, _, code) = run_str(&["--version"], b"");
         assert_eq!(code, 0);
         let text = String::from_utf8(out).unwrap();
@@ -213,7 +272,73 @@ mod tests {
         let (_out, err, code) = run_str(&["--bogus"], b"");
         assert_eq!(code, 2);
         let text = String::from_utf8(err).unwrap();
+        // Apple 批次 AA（L）：反引号前缀 + 单引号后缀。
+        #[cfg(target_vendor = "apple")]
+        assert!(text.contains("unrecognized option `--bogus'"), "{text}");
+        #[cfg(not(target_vendor = "apple"))]
         assert!(text.contains("unrecognized option '--bogus'"), "{text}");
         assert!(text.contains("Usage: grep-rs [OPTION]..."), "{text}");
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_prog_prefix_is_basename() {
+        // Apple 批次 AA（J）：完整路径 argv[0] → 诊断前缀仍为 basename
+        //（getprogname 语义；GNU 侧用完整 argv[0]——对照测试在 GNU 侧）。
+        let argv: Vec<OsString> = vec![OsString::from("--bogus")];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            OsString::from("/usr/local/bin/grep-rs"),
+            argv,
+            Cursor::new(b""),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 2);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.starts_with("grep-rs: unrecognized option"), "{text}");
+        assert!(text.contains("Usage: grep-rs [OPTION]..."), "{text}");
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn apple_grep_options_injection() {
+        // Apple 批次 AA（F）：strsep(" ") 切分、空 token 跳过、argv[0] 后插入。
+        let base = || vec![OsString::from("x")];
+        let r = inject_grep_options_with(Some(OsStr::new("-n -i")), base());
+        assert_eq!(
+            r,
+            vec![
+                OsString::from("-n"),
+                OsString::from("-i"),
+                OsString::from("x")
+            ]
+        );
+        // 连续空格 → 空 token 跳过。
+        let r = inject_grep_options_with(Some(OsStr::new("-n  -i")), base());
+        assert_eq!(
+            r,
+            vec![
+                OsString::from("-n"),
+                OsString::from("-i"),
+                OsString::from("x")
+            ]
+        );
+        // 尾随空格 → 尾部空 token 跳过。
+        let r = inject_grep_options_with(Some(OsStr::new("-n ")), base());
+        assert_eq!(r, vec![OsString::from("-n"), OsString::from("x")]);
+        // 未设/空 → 原样。
+        assert_eq!(
+            inject_grep_options_with(None, base()),
+            vec![OsString::from("x")]
+        );
+        assert_eq!(
+            inject_grep_options_with(Some(OsStr::new("")), base()),
+            vec![OsString::from("x")]
+        );
+        // 仅空格切分——tab 等其他空白保留在 token 内（strsep " "）。
+        let r = inject_grep_options_with(Some(OsStr::new("-n\t-v")), base());
+        assert_eq!(r, vec![OsString::from("-n\t-v"), OsString::from("x")]);
     }
 }
