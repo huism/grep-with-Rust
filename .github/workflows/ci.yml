@@ -150,8 +150,12 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" --version
       - name: lint workflows
-        # 必须在仓库根运行：actionlint 自当前目录向上查找 git 项目与
-        # .github/workflows（CI 首跑教训：cd "$RUNNER_TEMP" 后运行会在
-        # 临时目录找不到项目而 rc=3 失败——run #3 根因，本地复现证实）。
+        # 注意：CWD 必须留在工作区根（actionlint 自 CWD 向上找
+        # .github/workflows——run #3 教训：cd 到 $RUNNER_TEMP 后
+        # "no project was found" rc=3）；块形式 + 引号路径避开
+        # 单行 run: 的 SC2086（run #1/#2 教训，runner shellcheck
+        # 0.9.0——与本机复现版本一致）。批次 Y 在 macOS 本机以
+        # actionlint 1.7.12 + shellcheck 0.10.0 独立复现同根因
+        # （cd 形态 rc=3、仓库根形态 rc=0）并验证修复形态。
         run: |
           "$RUNNER_TEMP/actionlint"

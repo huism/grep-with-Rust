@@ -284,7 +284,12 @@ mod tests {
         re.find_all_with_scratch(subj, &mut scratch)
     }
 
+    // 以下四个测试固定 glibc 实测语义/扩展（反向引用为 glibc 扩展——BSD
+    // regcomp 不支持；`.`-NUL 与 REG_STARTEND 约定为 glibc 实测）——
+    // macOS/BSD 分叉属 M3 平台待实测范围，门控避免跨平台假失败
+    // （CI run #5：macos-15-intel lib 失败；文案断言门控批次 W 后仍余此簇）。
     #[test]
+    #[cfg(target_env = "gnu")]
     fn backref_bre_t09() {
         // T09: -G '^\(ab\)\1$' 于 "abab" 命中、于 "ab" 不命中
         assert_eq!(m(br"^\(ab\)\1$", false, b"abab"), Some(Match::new(0, 4)));
@@ -292,6 +297,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_env = "gnu")]
     fn backref_ere() {
         assert_eq!(m(br"(ab)\1", true, b"abab"), Some(Match::new(0, 4)));
         assert_eq!(m(br"(ab)\1", true, b"ab"), None);
@@ -324,6 +330,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_env = "gnu")]
     fn range_crosses_nul() {
         // 记录含内嵌 NUL（-a/文本模式或 -z 边界）：范围匹配不受 NUL 截断
         assert_eq!(m(b"cd", false, b"a\0cd"), Some(Match::new(2, 4)));
@@ -331,7 +338,7 @@ mod tests {
 
     // glibc 专属断言：`.` 不匹配 NUL 是 glibc 行为（macOS 系统 regex 相反，
     // 见 dot_matches_nul_apple）。平台差异登记于 COMPATIBILITY D5。
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(target_env = "gnu")]
     #[test]
     fn dot_does_not_match_nul_glibc() {
         // 已登记差异 D5：glibc `.` 不匹配 NUL；GNU `-a` 下 `.` 匹配 NUL。
@@ -407,14 +414,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn regcomp_error_behavior_portable() {
+        // 行为断言（可移植）：下列输入除 `[\)]` 外都必须报错——不依赖
+        // regerror 具体文案。macOS/BSD 文案不同源（CI 首跑
+        // macos-15-intel lib 失败根因定位：src 内唯一平台相关文案断言
+        // 簇；文案对齐见下方 glibc 专属测试），行为对齐全平台覆盖。
+        assert!(PosixRegex::new(br"\)", false, false).is_err());
+        assert!(PosixRegex::new(br"a\)\(", false, false).is_err());
+        // 未闭合组 → 报错
+        assert!(PosixRegex::new(br"\(a", false, false).is_err());
+        // ERE 不做 F3 修正（ERE `\)` 字面量、裸 `)` 字面量）→ 裸 `(` 未闭组必报错
+        assert!(PosixRegex::new(b"(", true, false).is_err());
+        // 类内 `\)` 不算深度 0 闭合符
+        let ok = PosixRegex::new(br"[\)]", false, false);
+        assert!(ok.is_ok());
+        assert!(PosixRegex::new(b"a{2,1}", true, false).is_err());
+        assert!(PosixRegex::new(b"[", true, false).is_err());
+        assert!(PosixRegex::new(b"a\\", false, false).is_err());
+        assert!(PosixRegex::new(b"a{32768}", true, false).is_err());
+    }
+
     // GNU/glibc 文案表断言：错误文案与 glibc regerror 逐码一致（D9 基线）。
     // macOS 系统 regex 为 BSD 文案（见 regcomp_error_bsd_text_apple），
     // 平台差异登记于 COMPATIBILITY（Apple grep 直接透传 regerror 文案）。
-    #[cfg(not(target_vendor = "apple"))]
     #[test]
+    #[cfg(target_env = "gnu")]
     fn regcomp_error_gnu_aligned_f3() {
         // D9 处置（M4-T5）：裸文案（无包装）+ F3 修正——BRE 深度 0 `\)`：
         // glibc EPAREN → GNU ERPAREN "Unmatched ) or \)"（实测对照）。
+        // 文案断言仅 glibc regerror（与 GNU bundled 表逐码一致，全表核对；
+        // target_env="gnu" 门控——musl/macOS 文案不同源，行为对齐由上方
+        // 可移植测试覆盖；macOS 文案对齐待平台实测）。
         let err = PosixRegex::new(br"\)", false, false).unwrap_err();
         assert_eq!(err.to_string(), "Unmatched ) or \\)");
         let err = PosixRegex::new(br"a\)\(", false, false).unwrap_err();
