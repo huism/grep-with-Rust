@@ -3,7 +3,7 @@
 grep 的 Rust 重写（学习项目，私有仓库）。二进制名 `grep-rs`。
 Linux 行为对齐目标：GNU grep 3.11（参照 `/usr/bin/grep`）；
 macOS 目标：Apple `/usr/bin/grep`（**待实测**——代码可移植，行为未在本机验证）。
-许可证未定（发布前待决项，不虚构授权——见 [SECURITY.md](SECURITY.md)）。
+许可证：MIT（见 [LICENSE](LICENSE)）。
 
 ## 支持范围
 

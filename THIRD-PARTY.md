@@ -17,8 +17,8 @@
 公告库 1683 条 × 上述 5 个依赖无命中）；`cargo deny check` rc=0
 （advisories/bans/licenses/sources 全 ok——配置 `deny.toml`：白名单
 MIT/Apache-2.0、禁重复版本与通配、仅 crates.io 官方 registry；自有
-crate 许可证待决 → 官方 `private.ignore` 路径，例外已登记理由/范围/
-到期/追踪项）。审计工具（用户级安装，非本仓库依赖）：cargo-audit
+crate 许可证 2026-12-23 经用户决定为 MIT——原 `private.ignore` 例外按
+到期条款撤销（例外登记见 docs/PROGRESS.md 批次 O/U），恢复全量检查）。审计工具（用户级安装，非本仓库依赖）：cargo-audit
 0.23.0、cargo-deny 0.22.3。
 
 许可证核实方式：读取 `~/.cargo/registry/src` 源码缓存中各 crate 的

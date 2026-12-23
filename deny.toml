@@ -20,18 +20,12 @@ wildcards = "deny"
 allow = ["MIT", "Apache-2.0"]
 confidence-threshold = 0.8
 
-# grep-rs 自有 crate 无 license 字段——许可证为发布前待决项（GREP_PROMPT
-# 第 8 节：不虚构授权）。Cargo.toml `publish = false`（未发布工作区成员）
-# → 官方 `private.ignore` 路径跳过其许可证检查（cargo-deny 文档：
-# "workspace members will not have their license expression checked if
-# they are not published"；`unlicensed` 键已被上游移除——PR #611）。
-# 例外登记：理由=许可待决；范围=仅自有 crate（第三方依赖 libc/cc/
-# shlex/find-msvc-tools 全部有 license 字段且在 allow 白名单内）；
-# 到期=许可证决定落地时（发布前检查清单 M5-T6）；追踪项=docs/ROADMAP.md
-# M5-T6 + Cargo.toml license 注释。落地后：删除本节、Cargo.toml 回填
-# license 字段、恢复全量检查。
-[licenses.private]
-ignore = true
+# 历史例外（2026-12-23 已撤销）：许可证曾为发布前待决项 → 官方
+# `private.ignore` 路径（Cargo.toml publish = false 未发布工作区成员；
+# 上游 `unlicensed` 键已移除——PR #611）。许可证经用户决定为 MIT
+# （Cargo.toml license 字段回填 + LICENSE 文件落地）→ 例外按其到期条款
+# 撤销，恢复全量许可证检查（cargo deny 复跑通过）。原例外登记
+# （理由/范围/到期/追踪项）见 docs/PROGRESS.md 批次 O/U。
 
 [sources]
 # 仅允许 crates.io 官方 registry；禁止 git/路径依赖引入。

@@ -5,7 +5,7 @@ edition = "2024"
 # MSRV：edition 2024 需要 1.85；依赖若要求更高则上调并在 CI 验证（M5-T1）。
 rust-version = "1.85.0"
 description = "grep 的 Rust 重写（Linux 对齐 GNU grep 3.11，macOS 对齐 Apple grep；学习项目）"
-# license：发布前待定（GREP_PROMPT 第 8 节：不虚构授权），见 docs/ROADMAP.md M5-T2。
+license = "MIT"
 publish = false
 
 [dependencies]

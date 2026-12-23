@@ -151,7 +151,8 @@ GREP_PROMPT.md、PROGRESS、ROADMAP、COMPATIBILITY → 检查 Git 工作树（�
 
 - [ ] 同一候选提交在目标原生平台矩阵冒烟（四组原生结果齐备）。
 - [ ] 按系统与架构命名压缩包 + 校验值 + 依赖清单（THIRD-PARTY 同步）。
-- [ ] 许可证决定落地（当前为发布前待决项——不虚构授权）。
+- [x] 许可证决定落地（MIT，2026-12-23：LICENSE + Cargo.toml 字段 +
+      deny.toml 例外撤销）。
 - [ ] `cargo audit` / `cargo deny` 无未处置高风险（M5-T3）。
 - [ ] 性能报告归档（M5-T4）；恢复演练完成（M5-T5）。
 - [ ] 对外发布需独立授权（默认仅生成候选产物）。

@@ -29,10 +29,17 @@
   D16 复核（断言量化族、多锚链模型、组内 es 段首形状处置；回退触发面与
   `-o` 分支首退化区间登记）；固定种子模糊测试基建 + 长记录差分用例
   （LR01–LR11）。
-- **M5 验收（进行中）**：M5-T1 CI 矩阵落地（4 原生 OS + 显式差分 + MSRV +
-  actionlint + dependabot；首跑待实测）；M5-T2 文档组（README、
-  man/grep-rs.1、CONTRIBUTING、SECURITY、CHANGELOG、THIRD-PARTY、文档示例
-  纳入冒烟测试、D10 帮助复核）。
+- **M5 验收（本机部分完成）**：M5-T1 CI 矩阵落地（4 原生 OS + 显式差分 +
+  MSRV + actionlint + dependabot；已推送，首跑进行中）；M5-T2 文档组
+  （README、man/grep-rs.1、CONTRIBUTING、SECURITY、CHANGELOG、
+  THIRD-PARTY、文档示例入冒烟测试、D10 帮助复核）；M5-T3 供应链审计
+  （cargo audit/deny 实测 rc=0 + deny.toml + CI supply-chain job）；
+  M5-T4 性能报告（tools/bench.py 8 工作负载 + docs/PERFORMANCE.md）；
+  M5-T5 恢复演练（仓库内模拟，如实记录）；M5-T6 候选构建
+  （tools/make_candidate.py，授权前只生成候选）；§6 内存安全工具实测
+  （Miri 纯 Rust 层 + ASAN 垫片边界）。
+- 许可证：MIT（用户决定 2026-12-23——LICENSE 文件 + Cargo.toml
+  `license` 字段；deny.toml 原 private.ignore 例外按到期条款撤销）。
 
 ### 已知差异（登记）
 
@@ -42,6 +49,7 @@
 
 ### 待办
 
-- M5-T3 供应链审计（cargo audit / cargo deny）、M5-T4 性能报告、M5-T5
-  恢复演练、M5-T6 候选构建；macOS 全部条目待实测。
-- 许可证：发布前待决项（不虚构授权）。
+- macOS 实测与收口（M3-T4/T6/T7 + Apple grep 基线 + man 渲染验证——
+  推送后用户在 Mac 上拉取执行）。
+- CI 首跑结果记录（已推送；结果待实测）。
+- 对外发布需独立授权（当前仅候选产物）。

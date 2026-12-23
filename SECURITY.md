@@ -55,6 +55,7 @@ VERIFY）。不存在受支持的旧版本——安全修复随开发线进行�
 - `cargo audit` / `cargo deny`（RustSec 公告、来源、许可、禁用依赖）：
   已落地（M5-T3）——本地实测均 rc=0（audit：1683 条公告 × 5 依赖无命中；
   deny：advisories/bans/licenses/sources 全 ok，配置 `deny.toml` 最小
-  白名单 + 例外登记理由/范围/到期/追踪项）；CI `supply-chain` job 随
+  白名单；自有 crate 许可证已定为 MIT（2026-12-23——原
+  private.ignore 例外按到期条款撤销，恢复全量检查）；CI `supply-chain` job 随
   PR/push 与每周定时运行（公告库更新后审计）。
 - 夹具、进度记录与上传产物中不放凭据、用户数据、完整环境变量或私有路径。

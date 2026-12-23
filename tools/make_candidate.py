@@ -33,6 +33,7 @@ DIST = os.path.join(ROOT, "dist")
 
 # 候选包内文档（依赖清单 = Cargo.lock + THIRD-PARTY.md + cargo tree 输出）
 DOCS = [
+    "LICENSE",
     "README.md",
     "CHANGELOG.md",
     "THIRD-PARTY.md",
