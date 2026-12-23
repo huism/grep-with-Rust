@@ -145,6 +145,10 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" --version
       - name: lint workflows
+        # 注意：CWD 必须留在工作区根（actionlint 自 CWD 向上找
+        # .github/workflows——run #3 教训：cd 到 $RUNNER_TEMP 后
+        # "no project was found" rc=3）；块形式 + 引号路径避开
+        # 单行 run: 的 SC2086（run #1/#2 教训，runner shellcheck
+        # 0.9.0——与本机复现版本一致）。
         run: |
-          cd "$RUNNER_TEMP" || exit 1
-          ./actionlint
+          "$RUNNER_TEMP/actionlint"

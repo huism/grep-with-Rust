@@ -368,9 +368,34 @@ mod tests {
     }
 
     #[test]
+    fn regcomp_error_behavior_portable() {
+        // 行为断言（可移植）：下列输入除 `[\)]` 外都必须报错——不依赖
+        // regerror 具体文案。macOS/BSD 文案不同源（CI 首跑
+        // macos-15-intel lib 失败根因定位：src 内唯一平台相关文案断言
+        // 簇；文案对齐见下方 glibc 专属测试），行为对齐全平台覆盖。
+        assert!(PosixRegex::new(br"\)", false, false).is_err());
+        assert!(PosixRegex::new(br"a\)\(", false, false).is_err());
+        // 未闭合组 → 报错
+        assert!(PosixRegex::new(br"\(a", false, false).is_err());
+        // ERE 不做 F3 修正（ERE `\)` 字面量、裸 `)` 字面量）→ 裸 `(` 未闭组必报错
+        assert!(PosixRegex::new(b"(", true, false).is_err());
+        // 类内 `\)` 不算深度 0 闭合符
+        let ok = PosixRegex::new(br"[\)]", false, false);
+        assert!(ok.is_ok());
+        assert!(PosixRegex::new(b"a{2,1}", true, false).is_err());
+        assert!(PosixRegex::new(b"[", true, false).is_err());
+        assert!(PosixRegex::new(b"a\\", false, false).is_err());
+        assert!(PosixRegex::new(b"a{32768}", true, false).is_err());
+    }
+
+    #[test]
+    #[cfg(target_env = "gnu")]
     fn regcomp_error_gnu_aligned_f3() {
         // D9 处置（M4-T5）：裸文案（无包装）+ F3 修正——BRE 深度 0 `\)`：
         // glibc EPAREN → GNU ERPAREN "Unmatched ) or \)"（实测对照）。
+        // 文案断言仅 glibc regerror（与 GNU bundled 表逐码一致，全表核对；
+        // target_env="gnu" 门控——musl/macOS 文案不同源，行为对齐由上方
+        // 可移植测试覆盖；macOS 文案对齐待平台实测）。
         let err = PosixRegex::new(br"\)", false, false).unwrap_err();
         assert_eq!(err.to_string(), "Unmatched ) or \\)");
         let err = PosixRegex::new(br"a\)\(", false, false).unwrap_err();
