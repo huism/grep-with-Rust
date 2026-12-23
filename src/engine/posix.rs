@@ -256,7 +256,12 @@ mod tests {
         re.find_all_with_scratch(subj, &mut scratch)
     }
 
+    // 以下四个测试固定 glibc 实测语义/扩展（反向引用为 glibc 扩展——BSD
+    // regcomp 不支持；`.`-NUL 与 REG_STARTEND 约定为 glibc 实测）——
+    // macOS/BSD 分叉属 M3 平台待实测范围，门控避免跨平台假失败
+    // （CI run #5：macos-15-intel lib 失败；文案断言门控批次 W 后仍余此簇）。
     #[test]
+    #[cfg(target_env = "gnu")]
     fn backref_bre_t09() {
         // T09: -G '^\(ab\)\1$' 于 "abab" 命中、于 "ab" 不命中
         assert_eq!(m(br"^\(ab\)\1$", false, b"abab"), Some(Match::new(0, 4)));
@@ -264,6 +269,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_env = "gnu")]
     fn backref_ere() {
         assert_eq!(m(br"(ab)\1", true, b"abab"), Some(Match::new(0, 4)));
         assert_eq!(m(br"(ab)\1", true, b"ab"), None);
@@ -296,12 +302,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_env = "gnu")]
     fn range_crosses_nul() {
         // 记录含内嵌 NUL（-a/文本模式或 -z 边界）：范围匹配不受 NUL 截断
         assert_eq!(m(b"cd", false, b"a\0cd"), Some(Match::new(2, 4)));
     }
 
     #[test]
+    #[cfg(target_env = "gnu")]
     fn dot_does_not_match_nul_glibc() {
         // 已登记差异 D5：glibc `.` 不匹配 NUL；GNU `-a` 下 `.` 匹配 NUL。
         // 本测试固定 glibc 现状，处置（对齐 GNU 或登记豁免）在 M3-T3/M4。
