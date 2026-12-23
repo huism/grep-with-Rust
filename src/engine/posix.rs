@@ -257,14 +257,21 @@ impl Drop for PosixRegex {
 /// regerror 文案（截断到 512 字节；GNU 措辞对齐在 M4-T5）。
 fn regerror_text(handle: *mut c_void, code: c_int) -> String {
     // SAFETY: 512 字节栈缓冲；grs_re_error 至多写入 bufsize 字节并 NUL 终止。
+    // 缓冲用 u8（字节语义）+ 显式 `as *mut/*const c_char` 转换：**c_char
+    // 符号性随平台**（x86_64-linux = i8、aarch64-linux = u8）——CI 首跑
+    // arm 教训：i8 缓冲直传 c_char 形参在 aarch64 上 E0308（clippy/diff
+    // 两 job 同根因——diff job 编译同一 lib）。文件内既有调用点（模式/
+    // 搜索缓冲）同约定。
     unsafe {
-        let mut buf = [0i8; 512];
-        let need = grs_re_error(handle, code, buf.as_mut_ptr(), buf.len());
+        let mut buf = [0u8; 512];
+        let need = grs_re_error(handle, code, buf.as_mut_ptr() as *mut c_char, buf.len());
         buf[buf.len() - 1] = 0; // 防御性保证终止
         if need == 0 {
             return format!("POSIX regex error {code}");
         }
-        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+        CStr::from_ptr(buf.as_ptr() as *const c_char)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -286,8 +293,9 @@ mod tests {
 
     // 以下四个测试固定 glibc 实测语义/扩展（反向引用为 glibc 扩展——BSD
     // regcomp 不支持；`.`-NUL 与 REG_STARTEND 约定为 glibc 实测）——
-    // macOS/BSD 分叉属 M3 平台待实测范围，门控避免跨平台假失败
-    // （CI run #5：macos-15-intel lib 失败；文案断言门控批次 W 后仍余此簇）。
+    // macOS/BSD 分叉属 M3 平台待实测范围，门控避免跨平台假失败。
+    // （注：run #5/#6 macos-15-intel lib 失败的主根因是 setlocale 并行
+    // 污染——批次 Y 已修；本门控为语义正确性措施，非该失败之充分解释。）
     #[test]
     #[cfg(target_env = "gnu")]
     fn backref_bre_t09() {

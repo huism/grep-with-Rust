@@ -161,9 +161,11 @@ pub fn fold_set(c: i32) -> Vec<i32> {
 mod tests {
     use super::*;
 
-    // 注意：单元测试进程不调 setlocale（C locale）——Unicode 折叠/词构成
-    // 的 locale 相关行为由差分 U 组（真实 LC_ALL 子进程）验证；这里只断言
-    // locale 无关结构与 ASCII 基线。
+    // 注意：单元测试进程不调 setlocale（C locale）——run() 的 setlocale
+    // 已按 cfg(not(test)) 门控（批次 Y：并行污染曾随机翻转 locale，
+    // CI run #5/#6 macos-15-intel lib 失败根因），此前提现在结构性成立。
+    // Unicode 折叠/词构成的 locale 相关行为由差分 U 组（真实 LC_ALL
+    // 子进程）验证；这里只断言 locale 无关结构与 ASCII 基线。
 
     #[test]
     fn line_valid_basics() {

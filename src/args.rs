@@ -1474,8 +1474,9 @@ mod tests {
 
     #[test]
     fn d_and_d_errors() {
-        // 单元进程未 setlocale → C codeset → ASCII 引号（GNU 实测：引用风格
-        // 随 locale，LC_ALL=C → '；UTF-8 → ‘ ’，见 quote_locale）。
+        // 单元进程未 setlocale（run() 的 cfg(not(test)) 门控保证——批次 Y）
+        // → C codeset → ASCII 引号（GNU 实测：引用风格随 locale，
+        // LC_ALL=C → '；UTF-8 → ‘ ’，见 quote_locale）。
         let e = p(&["-d", "bogus", "x"]).unwrap_err();
         assert_eq!(e.code, 1); // GNU 实测怪癖
         assert!(
